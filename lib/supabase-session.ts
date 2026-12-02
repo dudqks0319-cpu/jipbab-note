@@ -13,6 +13,15 @@ export function isPermanentSupabaseUser(user: User | null | undefined): user is 
   return Boolean(user && !isAnonymousSupabaseUser(user));
 }
 
+export async function getMatchingSupabaseSession(client: SupabaseClient, ownerId: string) {
+  const { data, error } = await client.auth.getSession();
+  return !error && data.session?.user.id === ownerId ? data.session : null;
+}
+
+export async function isCurrentSupabaseOwner(client: SupabaseClient, ownerId: string): Promise<boolean> {
+  return Boolean(await getMatchingSupabaseSession(client, ownerId));
+}
+
 export async function getVerifiedSupabaseUser(client: SupabaseClient): Promise<User | null> {
   const { data: sessionData, error: sessionError } = await client.auth.getSession();
   if (sessionError) {

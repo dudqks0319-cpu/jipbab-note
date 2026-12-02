@@ -4,6 +4,7 @@ import {
   replaceScopedLocalShoppingItems,
   upsertLocalShoppingItem,
 } from "../local-db/shopping-repository.ts";
+import { canWriteInventoryRecord } from "../local-db/inventory-scope.ts";
 import {
   LOCAL_DB_STORES,
   type LocalDataScopeContext,
@@ -11,8 +12,8 @@ import {
   type PendingSyncQueueEntry,
 } from "../local-db/schema.ts";
 import { mergeShoppingItems } from "../shopping-sync.ts";
-import { getSupabaseClient } from "../supabase.ts";
-import { ensureSignedSupabaseUser, isAnonymousSupabaseUser } from "../supabase-session.ts";
+import { createSessionSupabaseClient, getSupabaseClient } from "../supabase.ts";
+import { ensureSignedSupabaseUser, getMatchingSupabaseSession, isAnonymousSupabaseUser, isCurrentSupabaseOwner } from "../supabase-session.ts";
 import { withTimeout } from "../ingredient-sync.ts";
 import {
   clearPendingSync,
@@ -203,8 +204,11 @@ async function deleteRemoteShoppingItem(client: SupabaseClient, item: LocalShopp
 
 async function syncShoppingQueue(
   client: SupabaseClient,
+  authClient: SupabaseClient,
   userId: string,
+  deviceId: string,
   allowFamilyScope: boolean,
+  familyGroupId: string | null,
 ): Promise<void> {
   const entries = await listPendingSyncEntries(LOCAL_DB_STORES.shoppingItems);
   if (entries.length === 0) {
@@ -220,16 +224,21 @@ async function syncShoppingQueue(
       firstError ??= new Error("동기화 payload를 해석할 수 없습니다.");
       continue;
     }
-    if (item.familyGroupId && !allowFamilyScope) {
+    if (!canWriteInventoryRecord(item, deviceId, userId) ||
+      (item.familyGroupId && (!allowFamilyScope || (!item.userId && item.familyGroupId !== familyGroupId)))) {
       continue;
     }
+
+    if (!await isCurrentSupabaseOwner(authClient, userId)) return;
 
     try {
       if (entry.action === "delete") {
         await deleteRemoteShoppingItem(client, item);
+        if (!await isCurrentSupabaseOwner(authClient, userId)) return;
         await hardDeleteLocalShoppingItem(entry.recordId);
       } else {
         const synced = await upsertRemoteShoppingItem(client, item, userId);
+        if (!await isCurrentSupabaseOwner(authClient, userId)) return;
         await upsertLocalShoppingItem(synced);
       }
       await clearPendingSync(LOCAL_DB_STORES.shoppingItems, entry.recordId);
@@ -247,14 +256,11 @@ async function syncShoppingQueue(
 async function fetchRemoteShoppingItems(
   client: SupabaseClient,
   scopeContext: LocalDataScopeContext,
+  ownerId: string,
 ): Promise<LocalShoppingItem[]> {
-  const scopedQuery = applyShoppingScope(
-    client
-      .from("shopping_items")
-      .select("*")
-      .order("created_at", { ascending: false }) as unknown as ScopedSupabaseQuery,
-    scopeContext,
-  );
+  const query = client.from("shopping_items").select("*").order("created_at", { ascending: false });
+  const ownerQuery = scopeContext.scope === "personal" ? query.eq("user_id", ownerId) : query;
+  const scopedQuery = applyShoppingScope(ownerQuery as unknown as ScopedSupabaseQuery, scopeContext);
   const { data, error } = await withTimeout(
     Promise.resolve(scopedQuery),
     SHOPPING_SYNC_TIMEOUT_MS,
@@ -264,7 +270,7 @@ async function fetchRemoteShoppingItems(
   if (error) {
     if (scopeContext.scope === "personal" && hasMissingFamilyScopeColumnError(error)) {
       const legacyResult = await withTimeout(
-        Promise.resolve(client.from("shopping_items").select("*").order("created_at", { ascending: false })),
+        Promise.resolve(client.from("shopping_items").select("*").order("created_at", { ascending: false }).eq("user_id", ownerId)),
         SHOPPING_SYNC_TIMEOUT_MS,
         "장보기 목록 동기화 시간이 초과되었습니다.",
       );
@@ -294,15 +300,23 @@ export async function syncShoppingWithSupabase(
     return await listLocalShoppingItems(deviceId, scopeContext, { includeDeleted: true });
   }
 
-  if (!signedUser || (scopeContext.scope === "family" && isAnonymousSupabaseUser(signedUser))) {
+  if (!signedUser || signedUser.id !== scopeContext.ownerId ||
+    (scopeContext.scope === "family" && isAnonymousSupabaseUser(signedUser))) {
     return await listLocalShoppingItems(deviceId, scopeContext, { includeDeleted: true });
   }
 
-  await syncShoppingQueue(client, signedUser.id, !isAnonymousSupabaseUser(signedUser));
+  const session = await getMatchingSupabaseSession(client, signedUser.id);
+  if (!session) return await listLocalShoppingItems(deviceId, scopeContext, { includeDeleted: true });
+  const sessionClient = createSessionSupabaseClient(session.access_token);
+  await syncShoppingQueue(sessionClient, client, signedUser.id, deviceId, !isAnonymousSupabaseUser(signedUser), scopeContext.familyGroupId);
   const [localItems, remoteItems] = await Promise.all([
     listLocalShoppingItems(deviceId, scopeContext, { includeDeleted: true }),
-    fetchRemoteShoppingItems(client, scopeContext),
+    fetchRemoteShoppingItems(sessionClient, scopeContext, signedUser.id),
   ]);
-  const merged = mergeShoppingItems(localItems, remoteItems) as LocalShoppingItem[];
+  if (!await isCurrentSupabaseOwner(client, signedUser.id)) return localItems;
+  const scopedRemote = scopeContext.scope === "family"
+    ? remoteItems.map((item) => ({ ...item, familyCacheViewerId: signedUser.id }))
+    : remoteItems;
+  const merged = mergeShoppingItems(localItems, scopedRemote) as LocalShoppingItem[];
   return await replaceScopedLocalShoppingItems(deviceId, scopeContext, merged);
 }

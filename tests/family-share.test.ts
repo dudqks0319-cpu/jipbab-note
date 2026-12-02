@@ -53,7 +53,8 @@ test("family API binds authenticated requests to Supabase user identity", () => 
   assert.match(hookSource, /getSupabaseClient/);
   assert.match(hookSource, /auth\.getSession\(\)/);
   assert.match(hookSource, /Authorization: `Bearer \$\{accessToken\}`/);
-  assert.match(hookSource, /headers: await buildFamilyRequestHeaders\(\)/);
+  assert.match(hookSource, /headers: await buildFamilyRequestHeaders\(ownerId\)/);
+  assert.match(hookSource, /data\.session\?\.user\.id !== ownerId/);
   assert.match(apiSource, /getAuthenticatedServerUser/);
   assert.match(apiSource, /isAnonymousSupabaseUser/);
   assert.match(apiSource, /owner_user_id: userId/);

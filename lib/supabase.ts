@@ -40,6 +40,11 @@ function getRequiredSupabaseEnv() {
   };
 }
 
+export function createSessionSupabaseClient(accessToken: string): SupabaseClient {
+  const { supabaseUrl, supabaseAnonKey } = getRequiredSupabaseEnv();
+  return createClient(supabaseUrl, supabaseAnonKey, { accessToken: async () => accessToken });
+}
+
 export function getSupabaseClient(): SupabaseClient {
   if (clientCache) {
     return clientCache;

@@ -1,0 +1,7 @@
+{
+  "git": {
+    "deploymentEnabled": {
+      "codex/isolated-guest-ux-20261202": false
+    }
+  }
+}

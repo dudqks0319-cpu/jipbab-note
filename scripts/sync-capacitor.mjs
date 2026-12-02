@@ -135,6 +135,7 @@ if (platform === "ios") {
   const packagePath = path.join(cwd, "ios", "App", "CapApp-SPM", "Package.swift");
   const capacitorConfigPath = path.join(cwd, "ios", "App", "App", "capacitor.config.json");
   const enableGemmaPlugin = env.CAPACITOR_ENABLE_GEMMA_PLUGIN === "1";
+  const iosPackage = JSON.parse(readFileSync(path.join(cwd, "node_modules", "@capacitor", "ios", "package.json"), "utf8"));
   const packageSource = `// swift-tools-version: 5.9
 import PackageDescription
 
@@ -148,7 +149,7 @@ let package = Package(
             targets: ["CapApp-SPM"])
     ],
     dependencies: [
-        .package(url: "https://github.com/ionic-team/capacitor-swift-pm.git", exact: "8.3.1"),
+        .package(url: "https://github.com/ionic-team/capacitor-swift-pm.git", exact: "${iosPackage.version}"),
         .package(name: "CapacitorApp", path: "../../../node_modules/@capacitor/app"),
         .package(name: "CapacitorBrowser", path: "../../../node_modules/@capacitor/browser"),
         .package(name: "CapacitorLocalNotifications", path: "../../../node_modules/@capacitor/local-notifications")

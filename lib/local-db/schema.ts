@@ -37,12 +37,14 @@ export type LocalDataScope = "personal" | "family";
 export interface LocalDataScopeContext {
   scope: LocalDataScope;
   familyGroupId: string | null;
+  ownerId?: string | null;
 }
 
 export interface LocalSyncMetadata {
   deletedAt?: string | null;
   syncStatus?: SyncStatus;
   lastSyncedAt?: string | null;
+  familyCacheViewerId?: string;
 }
 
 export type LocalIngredientRecord = IngredientRecord & LocalSyncMetadata;

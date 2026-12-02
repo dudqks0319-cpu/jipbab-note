@@ -5,14 +5,15 @@ import {
   replaceScopedLocalIngredients,
   upsertLocalIngredient,
 } from "../local-db/ingredients-repository.ts";
+import { canWriteInventoryRecord } from "../local-db/inventory-scope.ts";
 import {
   LOCAL_DB_STORES,
   type LocalDataScopeContext,
   type LocalIngredientRecord,
   type PendingSyncQueueEntry,
 } from "../local-db/schema.ts";
-import { getSupabaseClient } from "../supabase.ts";
-import { ensureSignedSupabaseUser, isAnonymousSupabaseUser } from "../supabase-session.ts";
+import { createSessionSupabaseClient, getSupabaseClient } from "../supabase.ts";
+import { ensureSignedSupabaseUser, getMatchingSupabaseSession, isAnonymousSupabaseUser, isCurrentSupabaseOwner } from "../supabase-session.ts";
 import {
   clearPendingSync,
   listPendingSyncEntries,
@@ -223,8 +224,11 @@ async function deleteRemoteIngredient(client: SupabaseClient, record: LocalIngre
 
 async function syncIngredientQueue(
   client: SupabaseClient,
+  authClient: SupabaseClient,
   userId: string,
+  deviceId: string,
   allowFamilyScope: boolean,
+  familyGroupId: string | null,
 ): Promise<void> {
   const entries = await listPendingSyncEntries(LOCAL_DB_STORES.ingredients);
   if (entries.length === 0) {
@@ -240,16 +244,21 @@ async function syncIngredientQueue(
       firstError ??= new Error("동기화 payload를 해석할 수 없습니다.");
       continue;
     }
-    if (record.familyGroupId && !allowFamilyScope) {
+    if (!canWriteInventoryRecord(record, deviceId, userId) ||
+      (record.familyGroupId && (!allowFamilyScope || (!record.userId && record.familyGroupId !== familyGroupId)))) {
       continue;
     }
+
+    if (!await isCurrentSupabaseOwner(authClient, userId)) return;
 
     try {
       if (entry.action === "delete") {
         await deleteRemoteIngredient(client, record);
+        if (!await isCurrentSupabaseOwner(authClient, userId)) return;
         await hardDeleteLocalIngredient(entry.recordId);
       } else {
         const synced = await upsertRemoteIngredient(client, record, userId);
+        if (!await isCurrentSupabaseOwner(authClient, userId)) return;
         await upsertLocalIngredient(synced);
       }
       await clearPendingSync(LOCAL_DB_STORES.ingredients, entry.recordId);
@@ -267,9 +276,12 @@ async function syncIngredientQueue(
 async function fetchRemoteIngredients(
   client: SupabaseClient,
   scopeContext: LocalDataScopeContext,
+  ownerId: string,
 ): Promise<LocalIngredientRecord[]> {
+  const query = client.from("ingredients").select("*").order("created_at", { ascending: false });
+  const ownerQuery = scopeContext.scope === "personal" ? query.eq("user_id", ownerId) : query;
   const scopedQuery = applyIngredientScope(
-    client.from("ingredients").select("*").order("created_at", { ascending: false }) as unknown as ScopedSupabaseQuery,
+    ownerQuery as unknown as ScopedSupabaseQuery,
     scopeContext,
   );
   const { data, error } = await withTimeout(
@@ -281,7 +293,7 @@ async function fetchRemoteIngredients(
   if (error) {
     if (scopeContext.scope === "personal" && hasMissingFamilyScopeColumnError(error)) {
       const legacyResult = await withTimeout(
-        Promise.resolve(client.from("ingredients").select("*").order("created_at", { ascending: false })),
+        Promise.resolve(client.from("ingredients").select("*").order("created_at", { ascending: false }).eq("user_id", ownerId)),
         INGREDIENT_SYNC_TIMEOUT_MS,
         "재료 목록 동기화 시간이 초과되었습니다.",
       );
@@ -311,15 +323,23 @@ export async function syncIngredientsWithSupabase(
     return await listLocalIngredients(deviceId, scopeContext, { includeDeleted: true });
   }
 
-  if (!signedUser || (scopeContext.scope === "family" && isAnonymousSupabaseUser(signedUser))) {
+  if (!signedUser || signedUser.id !== scopeContext.ownerId ||
+    (scopeContext.scope === "family" && isAnonymousSupabaseUser(signedUser))) {
     return await listLocalIngredients(deviceId, scopeContext, { includeDeleted: true });
   }
 
-  await syncIngredientQueue(client, signedUser.id, !isAnonymousSupabaseUser(signedUser));
+  const session = await getMatchingSupabaseSession(client, signedUser.id);
+  if (!session) return await listLocalIngredients(deviceId, scopeContext, { includeDeleted: true });
+  const sessionClient = createSessionSupabaseClient(session.access_token);
+  await syncIngredientQueue(sessionClient, client, signedUser.id, deviceId, !isAnonymousSupabaseUser(signedUser), scopeContext.familyGroupId);
   const [localRecords, remoteRecords] = await Promise.all([
     listLocalIngredients(deviceId, scopeContext, { includeDeleted: true }),
-    fetchRemoteIngredients(client, scopeContext),
+    fetchRemoteIngredients(sessionClient, scopeContext, signedUser.id),
   ]);
-  const merged = mergeIngredientRecords(localRecords, remoteRecords) as LocalIngredientRecord[];
+  if (!await isCurrentSupabaseOwner(client, signedUser.id)) return localRecords;
+  const scopedRemote = scopeContext.scope === "family"
+    ? remoteRecords.map((item) => ({ ...item, familyCacheViewerId: signedUser.id }))
+    : remoteRecords;
+  const merged = mergeIngredientRecords(localRecords, scopedRemote) as LocalIngredientRecord[];
   return await replaceScopedLocalIngredients(deviceId, scopeContext, merged);
 }
