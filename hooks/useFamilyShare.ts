@@ -1,10 +1,10 @@
 // 이 파일은 가족 냉장고 공유 MVP 상태를 localStorage 우선으로 관리합니다.
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useState } from "react";
 import { v4 as uuidv4 } from "uuid";
 
-import { getDeviceId } from "@/lib/device-id";
+import { requireCloudSession } from "@/lib/cloud-session";
 import type { FamilyGroupRecord, FamilyMemberRecord } from "@/types";
 
 const STORAGE_KEY = "jipbab-note-family-group";
@@ -65,7 +65,6 @@ function safeWriteFamilyGroup(group: FamilyGroupRecord | null): void {
 }
 
 export function useFamilyShare() {
-  const deviceId = useMemo(() => getDeviceId(), []);
   const [group, setGroup] = useState<FamilyGroupRecord | null>(() => safeReadFamilyGroup());
   const [statusMessage, setStatusMessage] = useState("");
   const [error, setError] = useState("");
@@ -83,7 +82,7 @@ export function useFamilyShare() {
       name: groupName.trim().slice(0, 40) || "우리 가족 냉장고",
       inviteCode: makeInviteCode(),
       ownerName: owner,
-      members: [{ id: deviceId, name: owner, role: "owner", joinedAt: now }],
+      members: [{ id: uuidv4(), name: owner, role: "owner", joinedAt: now }],
       createdAt: now,
       updatedAt: now,
     };
@@ -93,17 +92,17 @@ export function useFamilyShare() {
     setError("");
 
     try {
+      const { session } = await requireCloudSession(true);
       const response = await fetch("/api/family-groups", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-device-id": deviceId,
+          Authorization: `Bearer ${session.access_token}`,
         },
         body: JSON.stringify({
           action: "create",
           groupId: nextGroup.id,
           groupName: nextGroup.name,
-          inviteCode: nextGroup.inviteCode,
           displayName: owner,
         }),
       });
@@ -117,7 +116,7 @@ export function useFamilyShare() {
     } catch {
       setStatusMessage("로컬 가족 냉장고로 먼저 저장했어요. 로그인/DB 적용 후 클라우드 공유됩니다.");
     }
-  }, [deviceId, saveGroup]);
+  }, [saveGroup]);
 
   const joinGroup = useCallback(async (inviteCode: string, memberName: string) => {
     const normalizedCode = inviteCode.trim().toUpperCase();
@@ -133,11 +132,12 @@ export function useFamilyShare() {
     setError("");
 
     try {
+      const { session } = await requireCloudSession(true);
       const response = await fetch("/api/family-groups", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-device-id": deviceId,
+          Authorization: `Bearer ${session.access_token}`,
         },
         body: JSON.stringify({
           action: "join",
@@ -158,7 +158,7 @@ export function useFamilyShare() {
       setStatusMessage("");
       setError("초대코드를 확인하지 못했어요. 코드, 로그인, 네트워크 상태를 확인해 주세요.");
     }
-  }, [deviceId, saveGroup]);
+  }, [saveGroup]);
 
   const addLocalMember = useCallback((memberName: string) => {
     if (!group) return;

@@ -20,12 +20,6 @@ const requiredTables = [
 ];
 
 const requiredPolicies = {
-  ingredients: [
-    "ingredients_select_own",
-    "ingredients_insert_own",
-    "ingredients_update_own",
-    "ingredients_delete_own",
-  ],
   recipes: [
     "recipes_select_public",
     "recipes_insert_service_role",
@@ -38,41 +32,13 @@ const requiredPolicies = {
     "recipe_sources_update_service_role",
     "recipe_sources_delete_service_role",
   ],
-  favorites: [
-    "favorites_select_own",
-    "favorites_insert_own",
-    "favorites_update_own",
-    "favorites_delete_own",
-  ],
-  shopping_items: [
-    "shopping_items_select_own",
-    "shopping_items_insert_own",
-    "shopping_items_update_own",
-    "shopping_items_delete_own",
-  ],
   partner_links: ["partner_links_select_active"],
-  family_groups: [
-    "family_groups_select_member",
-    "family_groups_insert_owner",
-    "family_groups_update_owner",
-  ],
-  family_members: [
-    "family_members_select_same_group",
-    "family_members_insert_self_or_owner",
-    "family_members_delete_self_or_owner",
-  ],
   account_deletion_requests: [
     "account_deletion_requests_select_own",
     "account_deletion_requests_insert_own",
   ],
   account_deletion_request_events: ["account_deletion_request_events_select_own"],
 };
-
-const guestDevicePolicies = [
-  ...requiredPolicies.ingredients,
-  ...requiredPolicies.favorites,
-  ...requiredPolicies.shopping_items,
-];
 
 const serviceRolePolicies = [
   "recipes_insert_service_role",
@@ -95,6 +61,7 @@ const requiredMigrationFiles = [
   "20260508133307_add_partner_links.sql",
   "20260508143719_optimize_rls_initplan.sql",
   "20260521160347_add_family_group_rpc.sql",
+  "20261202000200_verified_guest_ownership.sql",
 ];
 
 function readSqlBundle() {
@@ -189,23 +156,14 @@ for (const tableName of requiredTables) {
   }
 }
 
-for (const policyName of guestDevicePolicies) {
-  const block = getPolicyBlock(sql, policyName);
-  if (!block) {
-    continue;
-  }
-
-  if (block.includes("(select auth.uid())") && block.includes("(select app.current_device_id())")) {
-    addResult(results, "pass", `${policyName} ownership`, "uses cached auth uid and current device id");
-  } else {
-    addResult(
-      results,
-      "fail",
-      `${policyName} ownership`,
-      "must constrain both authenticated user_id and guest device_id with cached auth/app calls",
-    );
-  }
-}
+const ownershipMigration = readFileSync(
+  path.join(migrationsDir, "20261202000200_verified_guest_ownership.sql"), "utf8",
+);
+const ownershipUsesSession = ownershipMigration.includes("using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()))")
+  && ownershipMigration.includes("as $$ select null::text $$")
+  && ownershipMigration.includes("revoke all on public.family_groups, public.family_members from public, anon, authenticated");
+addResult(results, ownershipUsesSession ? "pass" : "fail", "Guest ownership",
+  "private ownership uses auth.uid() and legacy device authorization is disabled");
 
 for (const policyName of serviceRolePolicies) {
   const block = getPolicyBlock(sql, policyName);

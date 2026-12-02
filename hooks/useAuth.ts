@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type SupabaseClient, type User } from "@supabase/supabase-js";
 
 import { getDeviceId } from "@/lib/device-id";
-import { migrateDeviceData } from "@/lib/migrate-device-data";
+import { migrateLocalDeviceData } from "@/lib/migrate-device-data";
 import { getSupabaseClient } from "@/lib/supabase";
 import { resolveAuthProviderOptions, type ResolvedAuthProviderOption } from "@/lib/auth-config";
 import type {
@@ -43,13 +43,13 @@ function buildProviderOptions(): ResolvedAuthProviderOption[] {
   });
 }
 
-function createAuthClient(deviceId: string): SupabaseClient | null {
+function createAuthClient(): SupabaseClient | null {
   if (!PUBLIC_SUPABASE_URL || !PUBLIC_SUPABASE_ANON_KEY) {
     return null;
   }
 
   // Auth도 lib/supabase.ts의 캐시된 client를 사용해서 GoTrueClient 중복 생성을 줄입니다.
-  return getSupabaseClient({ deviceId });
+  return getSupabaseClient();
 }
 
 function resolveUserDisplayName(user: User | null): string {
@@ -152,11 +152,6 @@ export function useAuth(): UseAuthResult {
         return;
       }
 
-      const client = createAuthClient(deviceId);
-      if (!client) {
-        return;
-      }
-
       const migrationKey = `${deviceId}:${nextUser.id}`;
       if (migratedKeyRef.current.has(migrationKey)) {
         return;
@@ -166,11 +161,7 @@ export function useAuth(): UseAuthResult {
       setMigrating(true);
 
       try {
-        const result = await migrateDeviceData({
-          client,
-          deviceId,
-          userId: nextUser.id,
-        });
+        const result = migrateLocalDeviceData(deviceId, nextUser.id);
         setMigrationResult(result);
       } catch (caught) {
         const message = caught instanceof Error ? caught.message : "디바이스 데이터 이전 중 오류가 발생했습니다.";
@@ -184,7 +175,7 @@ export function useAuth(): UseAuthResult {
   );
 
   const refreshUser = useCallback(async () => {
-    const client = createAuthClient(deviceId);
+    const client = createAuthClient();
     if (!client) {
       setError(toAuthError(AUTH_UNAVAILABLE_MESSAGE, "config"));
       return;
@@ -200,11 +191,11 @@ export function useAuth(): UseAuthResult {
     if (data.user) {
       await runMigration(data.user);
     }
-  }, [deviceId, runMigration]);
+  }, [runMigration]);
 
   const signInWithProvider = useCallback(
     async (provider: OAuthProvider) => {
-      const client = createAuthClient(deviceId);
+      const client = createAuthClient();
       if (!client) {
         setError(toAuthError(AUTH_UNAVAILABLE_MESSAGE, "config"));
         return;
@@ -240,12 +231,12 @@ export function useAuth(): UseAuthResult {
         setSigningIn(false);
       }
     },
-    [deviceId, providers],
+    [providers],
   );
 
   const signInWithEmail = useCallback(
     async (email: string, password: string) => {
-      const client = createAuthClient(deviceId);
+      const client = createAuthClient();
       if (!client) {
         setError(toAuthError(AUTH_UNAVAILABLE_MESSAGE, "config"));
         return false;
@@ -278,12 +269,12 @@ export function useAuth(): UseAuthResult {
         setSigningIn(false);
       }
     },
-    [deviceId, runMigration],
+    [runMigration],
   );
 
   const signUpWithEmail = useCallback(
     async (email: string, password: string, nickname?: string) => {
-      const client = createAuthClient(deviceId);
+      const client = createAuthClient();
       if (!client) {
         setError(toAuthError(AUTH_UNAVAILABLE_MESSAGE, "config"));
         return false;
@@ -326,11 +317,11 @@ export function useAuth(): UseAuthResult {
         setSigningIn(false);
       }
     },
-    [deviceId, runMigration],
+    [runMigration],
   );
 
   const signOut = useCallback(async () => {
-    const client = createAuthClient(deviceId);
+    const client = createAuthClient();
     if (!client) {
       setError(toAuthError(AUTH_UNAVAILABLE_MESSAGE, "config"));
       return;
@@ -347,10 +338,10 @@ export function useAuth(): UseAuthResult {
     migratedKeyRef.current.clear();
     setMigrationResult(null);
     setUser(null);
-  }, [deviceId]);
+  }, []);
 
   useEffect(() => {
-    const client = createAuthClient(deviceId);
+    const client = createAuthClient();
     if (!client) {
       setLoading(false);
       setError(toAuthError(AUTH_UNAVAILABLE_MESSAGE, "config"));
@@ -398,7 +389,7 @@ export function useAuth(): UseAuthResult {
       isMounted = false;
       subscription.subscription.unsubscribe();
     };
-  }, [deviceId, runMigration]);
+  }, [runMigration]);
 
   return {
     user,

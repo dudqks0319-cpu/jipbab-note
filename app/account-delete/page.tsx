@@ -2,10 +2,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { useAuth } from "@/hooks/useAuth";
-import { getDeviceId } from "@/lib/device-id";
 import { getSupportEmail, getSupportMailtoUrl } from "@/lib/external-links";
 import { getSupabaseClient } from "@/lib/supabase";
 
@@ -28,7 +27,6 @@ export default function AccountDeletePage() {
   const supportEmail = getSupportEmail();
   const mailtoUrl = getSupportMailtoUrl("집밥노트 계정 삭제 요청");
   const { user, isAuthenticated, loading } = useAuth();
-  const deviceId = useMemo(() => getDeviceId(), []);
   const [reason, setReason] = useState("");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -42,7 +40,7 @@ export default function AccountDeletePage() {
     }
 
     try {
-      const client = getSupabaseClient({ deviceId });
+      const client = getSupabaseClient();
       const { data } = await client
         .from("account_deletion_requests")
         .select("id,status,reason,created_at,updated_at")
@@ -58,7 +56,7 @@ export default function AccountDeletePage() {
   useEffect(() => {
     void refreshRequests();
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.id, deviceId]);
+  }, [user?.id]);
 
   const handleSubmit = async () => {
     if (!user) {
@@ -71,7 +69,7 @@ export default function AccountDeletePage() {
     setStatusMessage(null);
 
     try {
-      const client = getSupabaseClient({ deviceId });
+      const client = getSupabaseClient();
       const { error } = await client.from("account_deletion_requests").insert({
         user_id: user.id,
         email: user.email ?? null,

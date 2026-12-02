@@ -6,7 +6,9 @@ import { v4 as uuidv4 } from "uuid";
 
 import { getDeviceId } from "@/lib/device-id";
 import { mergeShoppingItems } from "@/lib/shopping-sync";
-import { getSupabaseClient } from "@/lib/supabase";
+import { NoCloudSessionError, requireCloudSession } from "@/lib/cloud-session";
+import { belongsToPrivateCache, replacePrivateCache } from "@/lib/private-cache";
+import { useCloudOwner } from "@/hooks/useCloudOwner";
 import type { IngredientCategory, ShoppingItem, ShoppingItemDraft } from "@/types";
 
 const STORAGE_KEY = "jipbab-note-shopping-items";
@@ -58,7 +60,7 @@ function rowToItem(row: RawShoppingRow): ShoppingItem {
   };
 }
 
-function safeReadLocalItems(deviceId: string): ShoppingItem[] {
+function readStoredItems(): ShoppingItem[] {
   if (typeof window === "undefined") {
     return [];
   }
@@ -87,22 +89,26 @@ function safeReadLocalItems(deviceId: string): ShoppingItem[] {
           typeof record.checked === "boolean" &&
           typeof record.createdAt === "string"
         );
-      })
-      .filter((item) => !item.deviceId || item.deviceId === deviceId);
+      });
   } catch {
     return [];
   }
 }
 
-function safeWriteLocalItems(nextItems: ShoppingItem[]): void {
+function safeReadLocalItems(deviceId: string, userId: string | null) {
+  return readStoredItems().filter((item) => belongsToPrivateCache(item, deviceId, userId));
+}
+
+function safeWriteLocalItems(nextItems: ShoppingItem[], deviceId: string, userId: string | null): void {
   if (typeof window === "undefined") {
     return;
   }
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextItems));
+  const records = replacePrivateCache(readStoredItems(), nextItems, deviceId, userId);
+  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
 }
 
-function upsertLocalItems(nextItems: ShoppingItem[], deviceId: string): ShoppingItem[] {
-  const current = safeReadLocalItems(deviceId);
+function upsertLocalItems(nextItems: ShoppingItem[], deviceId: string, userId: string | null): ShoppingItem[] {
+  const current = safeReadLocalItems(deviceId, userId);
   const nextMap = new Map(current.map((item) => [item.id, item]));
   nextItems.forEach((item) => {
     nextMap.set(item.id, item);
@@ -110,24 +116,24 @@ function upsertLocalItems(nextItems: ShoppingItem[], deviceId: string): Shopping
   const merged = Array.from(nextMap.values()).sort(
     (left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime(),
   );
-  safeWriteLocalItems(merged);
+  safeWriteLocalItems(merged, deviceId, userId);
   return merged;
 }
 
-function replaceLocalItems(nextItems: ShoppingItem[]): ShoppingItem[] {
-  safeWriteLocalItems(nextItems);
+function replaceLocalItems(nextItems: ShoppingItem[], deviceId: string, userId: string | null): ShoppingItem[] {
+  safeWriteLocalItems(nextItems, deviceId, userId);
   return nextItems;
 }
 
-function removeLocalItem(deviceId: string, itemId: string): ShoppingItem[] {
-  const nextItems = safeReadLocalItems(deviceId).filter((item) => item.id !== itemId);
-  safeWriteLocalItems(nextItems);
+function removeLocalItem(deviceId: string, userId: string | null, itemId: string): ShoppingItem[] {
+  const nextItems = safeReadLocalItems(deviceId, userId).filter((item) => item.id !== itemId);
+  safeWriteLocalItems(nextItems, deviceId, userId);
   return nextItems;
 }
 
-function removeLocalCheckedItems(deviceId: string): ShoppingItem[] {
-  const nextItems = safeReadLocalItems(deviceId).filter((item) => !item.checked);
-  safeWriteLocalItems(nextItems);
+function removeLocalCheckedItems(deviceId: string, userId: string | null): ShoppingItem[] {
+  const nextItems = safeReadLocalItems(deviceId, userId).filter((item) => !item.checked);
+  safeWriteLocalItems(nextItems, deviceId, userId);
   return nextItems;
 }
 
@@ -190,7 +196,9 @@ export interface UseShoppingResult {
 
 export function useShopping(): UseShoppingResult {
   const deviceId = useMemo(() => getDeviceId(), []);
-  const [items, setItems] = useState<ShoppingItem[]>([]);
+  const ownerId = useCloudOwner();
+  const [storedItems, setItems] = useState<ShoppingItem[]>([]);
+  const items = useMemo(() => storedItems.filter((item) => belongsToPrivateCache(item, deviceId, ownerId)), [storedItems, deviceId, ownerId]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<ShoppingQueryError | null>(null);
   const [source, setSource] = useState<ShoppingQuerySource>("local");
@@ -198,31 +206,34 @@ export function useShopping(): UseShoppingResult {
   const listItems = useCallback(async (): Promise<ShoppingItem[]> => {
     setLoading(true);
     setError(null);
+    let userId = ownerId;
 
     try {
-      const client = getSupabaseClient({ deviceId });
+      const { client, session } = await requireCloudSession();
+      userId = session.user.id;
       const { data, error: queryError } = await client
         .from("shopping_items")
         .select("*")
+        .eq("user_id", userId)
         .order("created_at", { ascending: false });
 
       if (queryError) {
         throw queryError;
       }
 
-      const localFallback = safeReadLocalItems(deviceId);
+      const localFallback = safeReadLocalItems(deviceId, userId);
       const mapped = (data ?? []).map((row) => rowToItem(row as RawShoppingRow));
       const merged = mergeShoppingItems(localFallback, mapped);
       setItems(merged);
       setSource("supabase");
-      replaceLocalItems(merged);
+      replaceLocalItems(merged, deviceId, userId);
       return merged;
     } catch (caught) {
-      const fallback = safeReadLocalItems(deviceId);
+      const fallback = safeReadLocalItems(deviceId, userId);
       setItems(fallback);
       setSource("local");
-      if (fallback.length > 0) {
-        console.warn("장보기 목록 로컬 표시로 전환", caught);
+      if (fallback.length > 0 || caught instanceof NoCloudSessionError) {
+        if (!(caught instanceof NoCloudSessionError)) console.warn("장보기 목록 로컬 표시로 전환", caught);
         setError(null);
       } else {
         setError(makeError(caught instanceof Error ? caught.message : "장보기 목록 조회 실패", "supabase"));
@@ -231,7 +242,7 @@ export function useShopping(): UseShoppingResult {
     } finally {
       setLoading(false);
     }
-  }, [deviceId]);
+  }, [deviceId, ownerId]);
 
   const addItems = useCallback(
     async (drafts: ShoppingItemDraft[]): Promise<void> => {
@@ -244,12 +255,11 @@ export function useShopping(): UseShoppingResult {
 
       setLoading(true);
       setError(null);
-      let userId: string | null = null;
+      let userId = ownerId;
 
       try {
-        const client = getSupabaseClient({ deviceId });
-        const { data: authData } = await client.auth.getUser();
-        userId = authData.user?.id ?? null;
+        const { client, session } = await requireCloudSession(true);
+        userId = session.user.id;
 
         const existingNames = new Set(items.map((item) => item.name.trim().toLowerCase()));
         const insertDrafts = cleanedDrafts.filter((draft) => !existingNames.has(draft.name.toLowerCase()));
@@ -269,10 +279,10 @@ export function useShopping(): UseShoppingResult {
 
         const inserted = (data ?? []).map((row) => rowToItem(row as RawShoppingRow));
         setItems((prev) => {
-          const nextItems = [...prev, ...inserted].sort(
+          const nextItems = [...prev.filter((item) => belongsToPrivateCache(item, deviceId, userId)), ...inserted].sort(
             (left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime(),
           );
-          replaceLocalItems(nextItems);
+          replaceLocalItems(nextItems, deviceId, userId);
           return nextItems;
         });
         setSource("supabase");
@@ -284,17 +294,18 @@ export function useShopping(): UseShoppingResult {
               (draft) => !prev.some((item) => item.name.trim().toLowerCase() === draft.name.trim().toLowerCase()),
             ),
             deviceId,
+            userId,
           );
           return nextItems;
         });
         setSource("local");
-        console.warn("장보기 항목 로컬 저장으로 전환", caught);
+        if (!(caught instanceof NoCloudSessionError)) console.warn("장보기 항목 로컬 저장으로 전환", caught);
         setError(null);
       } finally {
         setLoading(false);
       }
     },
-    [deviceId, items],
+    [deviceId, items, ownerId],
   );
 
   const addItem = useCallback(
@@ -308,9 +319,11 @@ export function useShopping(): UseShoppingResult {
     async (itemId: string): Promise<void> => {
       setLoading(true);
       setError(null);
+      let userId = ownerId;
 
       try {
-        const client = getSupabaseClient({ deviceId });
+        const { client, session } = await requireCloudSession();
+        userId = session.user.id;
         const target = items.find((item) => item.id === itemId);
         if (!target) {
           setLoading(false);
@@ -320,7 +333,7 @@ export function useShopping(): UseShoppingResult {
         const { data, error: queryError } = await client
           .from("shopping_items")
           .update({ checked: !target.checked })
-          .eq("id", itemId)
+          .eq("id", itemId).eq("user_id", userId)
           .select("*")
           .maybeSingle();
 
@@ -328,15 +341,12 @@ export function useShopping(): UseShoppingResult {
           throw queryError;
         }
 
-        if (!data) {
-          setLoading(false);
-          return;
-        }
+        if (!data) throw new Error("클라우드에서 장보기 항목을 찾지 못했어요.");
 
         const nextItem = rowToItem(data as RawShoppingRow);
         setItems((prev) => {
           const nextItems = prev.map((item) => (item.id === itemId ? nextItem : item));
-          replaceLocalItems(nextItems);
+          replaceLocalItems(nextItems, deviceId, userId);
           return nextItems;
         });
         setSource("supabase");
@@ -351,83 +361,87 @@ export function useShopping(): UseShoppingResult {
                 }
               : item,
           );
-          replaceLocalItems(nextItems);
+          replaceLocalItems(nextItems, deviceId, userId);
           return nextItems;
         });
         setSource("local");
-        console.warn("장보기 항목 업데이트 로컬 저장으로 전환", caught);
+        if (!(caught instanceof NoCloudSessionError)) console.warn("장보기 항목 업데이트 로컬 저장으로 전환", caught);
         setError(null);
       } finally {
         setLoading(false);
       }
     },
-    [deviceId, items],
+    [deviceId, items, ownerId],
   );
 
   const removeItem = useCallback(
     async (itemId: string): Promise<void> => {
       setLoading(true);
       setError(null);
+      let userId = ownerId;
 
       try {
-        const client = getSupabaseClient({ deviceId });
-        const { error: queryError } = await client.from("shopping_items").delete().eq("id", itemId);
+        const { client, session } = await requireCloudSession();
+        userId = session.user.id;
+        const { error: queryError } = await client.from("shopping_items").delete().eq("id", itemId).eq("user_id", userId);
         if (queryError) {
           throw queryError;
         }
 
         setItems((prev) => {
           const nextItems = prev.filter((item) => item.id !== itemId);
-          replaceLocalItems(nextItems);
+          replaceLocalItems(nextItems, deviceId, userId);
           return nextItems;
         });
         setSource("supabase");
       } catch (caught) {
-        const nextItems = removeLocalItem(deviceId, itemId);
+        const nextItems = removeLocalItem(deviceId, userId, itemId);
         setItems(nextItems);
         setSource("local");
-        console.warn("장보기 항목 삭제 로컬 저장으로 전환", caught);
+        if (!(caught instanceof NoCloudSessionError)) console.warn("장보기 항목 삭제 로컬 저장으로 전환", caught);
         setError(null);
       } finally {
         setLoading(false);
       }
     },
-    [deviceId],
+    [deviceId, ownerId],
   );
 
   const clearCheckedItems = useCallback(async (): Promise<void> => {
     setLoading(true);
     setError(null);
+    let userId = ownerId;
 
     try {
-      const client = getSupabaseClient({ deviceId });
+      const { client, session } = await requireCloudSession();
+      userId = session.user.id;
       const checkedIds = items.filter((item) => item.checked).map((item) => item.id);
       if (checkedIds.length === 0) {
         setLoading(false);
         return;
       }
 
-      const { error: queryError } = await client.from("shopping_items").delete().in("id", checkedIds);
+      const { error: queryError } = await client.from("shopping_items").delete().in("id", checkedIds).eq("user_id", userId);
       if (queryError) {
         throw queryError;
       }
 
       setItems((prev) => {
         const nextItems = prev.filter((item) => !item.checked);
-        replaceLocalItems(nextItems);
+        replaceLocalItems(nextItems, deviceId, userId);
         return nextItems;
       });
       setSource("supabase");
     } catch (caught) {
-      const nextItems = removeLocalCheckedItems(deviceId);
+      const nextItems = removeLocalCheckedItems(deviceId, userId);
       setItems(nextItems);
       setSource("local");
-      console.warn("완료 항목 정리 로컬 저장으로 전환", caught);
+      if (!(caught instanceof NoCloudSessionError)) console.warn("완료 항목 정리 로컬 저장으로 전환", caught);
       setError(null);
     } finally {
       setLoading(false);
     }
-  }, [deviceId, items]);
+  }, [deviceId, items, ownerId]);
 
   useEffect(() => {
     void listItems();
