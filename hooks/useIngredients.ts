@@ -4,8 +4,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { v4 as uuidv4 } from "uuid";
 
+import { useCloudOwner } from "@/hooks/useCloudOwner";
 import { getDeviceId } from "@/lib/device-id";
 import {
+  belongsToIngredientScope,
   getLocalIngredient,
   listLocalIngredients,
   nextIngredientSyncStatus,
@@ -13,6 +15,7 @@ import {
   upsertLocalIngredient,
   markLocalIngredientDeleted,
 } from "@/lib/local-db/ingredients-repository";
+import { canWriteInventoryRecord } from "@/lib/local-db/inventory-scope";
 import { subscribeLocalDb } from "@/lib/local-db";
 import {
   LOCAL_DB_STORES,
@@ -89,6 +92,7 @@ function buildScopeContext(options?: IngredientScopeOptions): IngredientScopeCon
 
 function makeLocalRecord(
   deviceId: string,
+  ownerId: string | null,
   payload: IngredientFormPayload,
   familyGroupId: string | null,
 ): LocalIngredientRecord {
@@ -98,7 +102,7 @@ function makeLocalRecord(
   return {
     id: uuidv4(),
     deviceId,
-    userId: null,
+    userId: ownerId,
     familyGroupId,
     name: normalized.name,
     category: normalized.category ?? null,
@@ -169,12 +173,13 @@ function visibleIngredients(items: LocalIngredientRecord[]): IngredientRecord[] 
 
 export function useIngredients(options?: IngredientScopeOptions): UseIngredientsResult {
   const deviceId = useMemo(() => getDeviceId(), []);
+  const ownerId = useCloudOwner();
   const requestedScope = options?.scope ?? "personal";
   const requestedFamilyGroupId = options?.familyGroupId ?? null;
   const enabled = options?.enabled ?? true;
   const scopeContext = useMemo(
-    () => buildScopeContext({ scope: requestedScope, familyGroupId: requestedFamilyGroupId }),
-    [requestedFamilyGroupId, requestedScope],
+    () => ({ ...buildScopeContext({ scope: requestedScope, familyGroupId: requestedFamilyGroupId }), ownerId }),
+    [ownerId, requestedFamilyGroupId, requestedScope],
   );
   const [ingredients, setIngredients] = useState<IngredientRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -254,7 +259,7 @@ export function useIngredients(options?: IngredientScopeOptions): UseIngredients
 
       try {
         const local = await getLocalIngredient(ingredientId);
-        if (local && !local.deletedAt) {
+        if (local && !local.deletedAt && belongsToIngredientScope(local, deviceId, scopeContext)) {
           return local;
         }
 
@@ -267,7 +272,7 @@ export function useIngredients(options?: IngredientScopeOptions): UseIngredients
         setLoading(false);
       }
     },
-    [syncInBackground],
+    [deviceId, scopeContext, syncInBackground],
   );
 
   const addIngredient = useCallback(
@@ -277,11 +282,12 @@ export function useIngredients(options?: IngredientScopeOptions): UseIngredients
 
       const nextRecord = makeLocalRecord(
         deviceId,
+        ownerId,
         payload,
         scopeContext.scope === "family" ? scopeContext.familyGroupId : null,
       );
       await upsertLocalIngredient(nextRecord);
-      await recordFridgeEvent(deviceId, null, nextRecord.id, "create", nextRecord);
+      await recordFridgeEvent(deviceId, ownerId, nextRecord.id, "create", nextRecord);
       const nextItems = await loadLocalIngredients();
       setIngredients(nextItems);
       setSource("local");
@@ -289,7 +295,7 @@ export function useIngredients(options?: IngredientScopeOptions): UseIngredients
       await queueAndSync(nextRecord, "create");
       return nextRecord;
     },
-    [deviceId, loadLocalIngredients, queueAndSync, scopeContext],
+    [deviceId, loadLocalIngredients, ownerId, queueAndSync, scopeContext],
   );
 
   const updateIngredient = useCallback(
@@ -298,7 +304,8 @@ export function useIngredients(options?: IngredientScopeOptions): UseIngredients
       setError(null);
 
       const target = await getLocalIngredient(ingredientId);
-      if (!target || target.deletedAt) {
+      if (!target || target.deletedAt || !belongsToIngredientScope(target, deviceId, scopeContext)
+        || !canWriteInventoryRecord(target, deviceId, ownerId)) {
         setError(makeError("재료를 수정하지 못했습니다. 잠시 후 다시 시도해주세요.", "local"));
         setLoading(false);
         return null;
@@ -315,7 +322,7 @@ export function useIngredients(options?: IngredientScopeOptions): UseIngredients
       await queueAndSync(nextRecord, syncAction);
       return nextRecord;
     },
-    [deviceId, loadLocalIngredients, queueAndSync],
+    [deviceId, loadLocalIngredients, ownerId, queueAndSync, scopeContext],
   );
 
   const deleteIngredient = useCallback(
@@ -324,7 +331,8 @@ export function useIngredients(options?: IngredientScopeOptions): UseIngredients
       setError(null);
 
       const target = await getLocalIngredient(ingredientId);
-      if (!target || target.deletedAt) {
+      if (!target || target.deletedAt || !belongsToIngredientScope(target, deviceId, scopeContext)
+        || !canWriteInventoryRecord(target, deviceId, ownerId)) {
         setLoading(false);
         return false;
       }
@@ -343,7 +351,7 @@ export function useIngredients(options?: IngredientScopeOptions): UseIngredients
       await queueAndSync(nextRecord, "delete");
       return true;
     },
-    [deviceId, loadLocalIngredients, queueAndSync],
+    [deviceId, loadLocalIngredients, ownerId, queueAndSync, scopeContext],
   );
 
   useEffect(() => {
@@ -364,6 +372,8 @@ export function useIngredients(options?: IngredientScopeOptions): UseIngredients
 
   return {
     ingredients: ingredients.filter(
+      (item) => belongsToIngredientScope(item, deviceId, scopeContext),
+    ).filter(
       (item, index, list) =>
         list.findIndex((target) => normalizeIngredientKey(target.name) === normalizeIngredientKey(item.name)) === index,
     ),

@@ -4,9 +4,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { v4 as uuidv4 } from "uuid";
 
+import { useCloudOwner } from "@/hooks/useCloudOwner";
 import { getDeviceId } from "@/lib/device-id";
 import { subscribeLocalDb } from "@/lib/local-db";
+import { canWriteInventoryRecord } from "@/lib/local-db/inventory-scope";
 import {
+  belongsToShoppingScope,
   getLocalShoppingItem,
   listLocalShoppingItems,
   markLocalShoppingItemDeleted,
@@ -87,6 +90,7 @@ function buildScopeContext(options?: ShoppingScopeOptions): ShoppingScopeContext
 
 function makeLocalItem(
   deviceId: string,
+  ownerId: string | null,
   draft: ShoppingItemDraft,
   familyGroupId: string | null,
 ): LocalShoppingItem {
@@ -96,7 +100,7 @@ function makeLocalItem(
   return {
     id: uuidv4(),
     deviceId,
-    userId: null,
+    userId: ownerId,
     familyGroupId,
     name: normalized.name,
     quantity: normalized.quantity ?? null,
@@ -174,11 +178,12 @@ function applyItemSyncStatus(item: LocalShoppingItem, action: PendingSyncAction)
 
 export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
   const deviceId = useMemo(() => getDeviceId(), []);
+  const ownerId = useCloudOwner();
   const requestedScope = options?.scope ?? "personal";
   const requestedFamilyGroupId = options?.familyGroupId ?? null;
   const scopeContext = useMemo(
-    () => buildScopeContext({ scope: requestedScope, familyGroupId: requestedFamilyGroupId }),
-    [requestedFamilyGroupId, requestedScope],
+    () => ({ ...buildScopeContext({ scope: requestedScope, familyGroupId: requestedFamilyGroupId }), ownerId }),
+    [ownerId, requestedFamilyGroupId, requestedScope],
   );
   const [items, setItems] = useState<ShoppingItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -262,13 +267,9 @@ export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
         );
 
         if (existingIndex >= 0) {
-          if (!options.mergeDuplicates) {
-            skippedDuplicates.push(draft.name);
-            continue;
-          }
-
           const existing = nextItems[existingIndex];
-          if (!existing) {
+          if (!existing || !options.mergeDuplicates || !canWriteInventoryRecord(existing, deviceId, ownerId)) {
+            skippedDuplicates.push(draft.name);
             continue;
           }
           const merged = mergeItemWithDraft(existing, draft);
@@ -283,6 +284,7 @@ export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
 
         const created = makeLocalItem(
           deviceId,
+          ownerId,
           draft,
           scopeContext.scope === "family" ? scopeContext.familyGroupId : null,
         );
@@ -305,7 +307,7 @@ export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
       await queueRecordsAndSync(changed);
       return { addedCount, mergedCount, skippedDuplicates, source: "local" };
     },
-    [deviceId, loadLocalItems, queueRecordsAndSync, scopeContext, source],
+    [deviceId, loadLocalItems, ownerId, queueRecordsAndSync, scopeContext, source],
   );
 
   const addItem = useCallback(
@@ -321,7 +323,8 @@ export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
       setError(null);
 
       const target = await getLocalShoppingItem(itemId);
-      if (!target || target.deletedAt) {
+      if (!target || target.deletedAt || !belongsToShoppingScope(target, deviceId, scopeContext)
+        || !canWriteInventoryRecord(target, deviceId, ownerId)) {
         setLoading(false);
         return;
       }
@@ -338,7 +341,7 @@ export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
       setLoading(false);
       await queueRecordsAndSync([{ record: nextItem, action }]);
     },
-    [loadLocalItems, queueRecordsAndSync],
+    [deviceId, loadLocalItems, ownerId, queueRecordsAndSync, scopeContext],
   );
 
   const removeItem = useCallback(
@@ -346,6 +349,12 @@ export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
       setLoading(true);
       setError(null);
 
+      const target = await getLocalShoppingItem(itemId);
+      if (!target || !belongsToShoppingScope(target, deviceId, scopeContext)
+        || !canWriteInventoryRecord(target, deviceId, ownerId)) {
+        setLoading(false);
+        return;
+      }
       const nextItem = await markLocalShoppingItemDeleted(itemId, "pending_delete");
       if (!nextItem) {
         setLoading(false);
@@ -358,7 +367,7 @@ export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
       setLoading(false);
       await queueRecordsAndSync([{ record: nextItem, action: "delete" }]);
     },
-    [loadLocalItems, queueRecordsAndSync],
+    [deviceId, loadLocalItems, ownerId, queueRecordsAndSync, scopeContext],
   );
 
   const clearCheckedItems = useCallback(async (): Promise<void> => {
@@ -366,7 +375,7 @@ export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
     setError(null);
 
     const currentItems = await listLocalShoppingItems(deviceId, scopeContext);
-    const checkedItems = currentItems.filter((item) => item.checked);
+    const checkedItems = currentItems.filter((item) => item.checked && canWriteInventoryRecord(item, deviceId, ownerId));
     if (checkedItems.length === 0) {
       setLoading(false);
       return;
@@ -385,7 +394,7 @@ export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
     setSource("local");
     setLoading(false);
     await queueRecordsAndSync(deletedItems.map((record) => ({ record, action: "delete" })));
-  }, [deviceId, loadLocalItems, queueRecordsAndSync, scopeContext]);
+  }, [deviceId, loadLocalItems, ownerId, queueRecordsAndSync, scopeContext]);
 
   useEffect(() => {
     return subscribeLocalDb(LOCAL_DB_STORES.shoppingItems, () => {
@@ -397,17 +406,15 @@ export function useShopping(options?: ShoppingScopeOptions): UseShoppingResult {
     void listItems();
   }, [listItems]);
 
-  const uncheckedCount = useMemo(
-    () => items.filter((item) => !item.checked).length,
-    [items],
+  const visibleItems = useMemo(
+    () => items.filter((item) => belongsToShoppingScope(item, deviceId, scopeContext)),
+    [deviceId, items, scopeContext],
   );
-  const checkedCount = useMemo(
-    () => items.filter((item) => item.checked).length,
-    [items],
-  );
+  const uncheckedCount = visibleItems.filter((item) => !item.checked).length;
+  const checkedCount = visibleItems.length - uncheckedCount;
 
   return {
-    items,
+    items: visibleItems,
     uncheckedCount,
     checkedCount,
     loading,

@@ -1,12 +1,13 @@
 // 이 파일은 가족 냉장고 공유 MVP 상태를 localStorage 우선으로 관리합니다.
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { v4 as uuidv4 } from "uuid";
 
+import { useCloudOwner } from "@/hooks/useCloudOwner";
 import { getDeviceId } from "@/lib/device-id";
-import { getSupabaseClient } from "@/lib/supabase";
-import { isPermanentSupabaseUser } from "@/lib/supabase-session";
+import { createSessionSupabaseClient, getSupabaseClient } from "@/lib/supabase";
+import { getMatchingSupabaseSession, isCurrentSupabaseOwner, isPermanentSupabaseUser } from "@/lib/supabase-session";
 import type { FamilyGroupRecord, FamilyMemberRecord } from "@/types";
 
 const STORAGE_KEY = "jipbab-note-family-group";
@@ -31,14 +32,13 @@ function normalizeMemberName(value: string): string {
   return value.trim().slice(0, 24);
 }
 
-function safeReadFamilyGroup(): FamilyGroupRecord | null {
-  if (typeof window === "undefined") return null;
-  const raw = window.localStorage.getItem(STORAGE_KEY);
-  if (!raw) return null;
-
+function safeReadFamilyGroup(key: string): FamilyGroupRecord | null | undefined {
+  if (typeof window === "undefined") return undefined;
   try {
-    const parsed = JSON.parse(raw) as Partial<FamilyGroupRecord>;
-    if (!parsed.id || !parsed.name || !parsed.inviteCode || !Array.isArray(parsed.members)) {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as Partial<FamilyGroupRecord> | null;
+    if (!parsed?.id || !parsed.name || !parsed.inviteCode || !Array.isArray(parsed.members)) {
       return null;
     }
     return {
@@ -57,19 +57,11 @@ function safeReadFamilyGroup(): FamilyGroupRecord | null {
   }
 }
 
-function safeWriteFamilyGroup(group: FamilyGroupRecord | null): void {
-  if (typeof window === "undefined") return;
-  if (!group) {
-    window.localStorage.removeItem(STORAGE_KEY);
-    return;
-  }
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(group));
-}
-
-async function buildFamilyRequestHeaders(): Promise<Record<string, string>> {
+async function buildFamilyRequestHeaders(ownerId: string | null): Promise<Record<string, string>> {
   const { data, error } = await getSupabaseClient().auth.getSession();
   const accessToken = data.session?.access_token?.trim();
-  if (error || !accessToken || !isPermanentSupabaseUser(data.session?.user)) {
+  if (error || !accessToken || !ownerId || data.session?.user.id !== ownerId
+    || !isPermanentSupabaseUser(data.session.user)) {
     throw new Error("permanent_session_required");
   }
 
@@ -79,16 +71,65 @@ async function buildFamilyRequestHeaders(): Promise<Record<string, string>> {
   };
 }
 
+async function readSignedFamilyGroup(ownerId: string): Promise<FamilyGroupRecord | null> {
+  const authClient = getSupabaseClient();
+  const session = await getMatchingSupabaseSession(authClient, ownerId);
+  if (!session || !isPermanentSupabaseUser(session.user)) throw new Error("family_session_required");
+  const client = createSessionSupabaseClient(session.access_token);
+  const { data: group, error } = await client.from("family_groups")
+    .select("id, name, invite_code, created_at, updated_at")
+    .order("updated_at", { ascending: false }).limit(1).maybeSingle();
+  if (error) throw error;
+  if (!group) return null;
+
+  const { data, error: memberError } = await client.rpc("get_family_group_members", { group_id_input: group.id });
+  if (memberError) throw memberError;
+  if (!await isCurrentSupabaseOwner(authClient, ownerId)) throw new Error("family_session_changed");
+  const members: FamilyMemberRecord[] = (data ?? []).map((member: {
+    member_id: string; display_name: string; role: FamilyMemberRecord["role"]; joined_at: string;
+  }) => ({
+    id: member.member_id,
+    name: member.display_name,
+    role: member.role,
+    joinedAt: member.joined_at,
+  }));
+  return {
+    id: group.id,
+    name: group.name,
+    inviteCode: group.invite_code,
+    ownerName: members.find((member) => member.role === "owner")?.name ?? "나",
+    members: members.slice(0, MAX_MEMBERS),
+    createdAt: group.created_at,
+    updatedAt: group.updated_at,
+  };
+}
+
 export function useFamilyShare() {
   const deviceId = useMemo(() => getDeviceId(), []);
-  const [group, setGroup] = useState<FamilyGroupRecord | null>(() => safeReadFamilyGroup());
+  const ownerId = useCloudOwner(true);
+  const storageKey = ownerId ? `${STORAGE_KEY}:user:${ownerId}` : `${STORAGE_KEY}:device:${deviceId}`;
+  const [cachedGroup, setCachedGroup] = useState<{ key: string; group: FamilyGroupRecord | null } | null>(null);
+  const storedGroup = cachedGroup?.key === storageKey ? cachedGroup.group : safeReadFamilyGroup(storageKey);
+  const previousLocalGroup = !ownerId && storedGroup === undefined ? safeReadFamilyGroup(STORAGE_KEY) : null;
+  const group = storedGroup !== undefined ? storedGroup
+    : previousLocalGroup?.members.some((member) => member.role === "owner" && member.id === deviceId)
+      ? previousLocalGroup : null;
   const [statusMessage, setStatusMessage] = useState("");
   const [error, setError] = useState("");
 
   const saveGroup = useCallback((nextGroup: FamilyGroupRecord | null) => {
-    setGroup(nextGroup);
-    safeWriteFamilyGroup(nextGroup);
-  }, []);
+    setCachedGroup({ key: storageKey, group: nextGroup });
+    window.localStorage.setItem(storageKey, JSON.stringify(nextGroup));
+  }, [storageKey]);
+
+  useEffect(() => {
+    if (!ownerId || storedGroup !== undefined) return;
+    let active = true;
+    void readSignedFamilyGroup(ownerId).then((nextGroup) => {
+      if (active) saveGroup(nextGroup);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [ownerId, saveGroup, storedGroup]);
 
   const createGroup = useCallback(async (groupName: string, ownerName: string) => {
     const now = new Date().toISOString();
@@ -110,7 +151,7 @@ export function useFamilyShare() {
     try {
       const response = await fetch("/api/family-groups", {
         method: "POST",
-        headers: await buildFamilyRequestHeaders(),
+        headers: await buildFamilyRequestHeaders(ownerId),
         body: JSON.stringify({
           action: "create",
           groupId: nextGroup.id,
@@ -129,7 +170,7 @@ export function useFamilyShare() {
     } catch {
       setStatusMessage("로컬 가족 냉장고로 먼저 저장했어요. 로그인/DB 적용 후 클라우드 공유됩니다.");
     }
-  }, [deviceId, saveGroup]);
+  }, [deviceId, ownerId, saveGroup]);
 
   const joinGroup = useCallback(async (inviteCode: string, memberName: string) => {
     const normalizedCode = inviteCode.trim().toUpperCase();
@@ -147,7 +188,7 @@ export function useFamilyShare() {
     try {
       const response = await fetch("/api/family-groups", {
         method: "POST",
-        headers: await buildFamilyRequestHeaders(),
+        headers: await buildFamilyRequestHeaders(ownerId),
         body: JSON.stringify({
           action: "join",
           inviteCode: normalizedCode,
@@ -167,7 +208,7 @@ export function useFamilyShare() {
       setStatusMessage("");
       setError("초대코드를 확인하지 못했어요. 코드, 로그인, 네트워크 상태를 확인해 주세요.");
     }
-  }, [saveGroup]);
+  }, [ownerId, saveGroup]);
 
   const addLocalMember = useCallback((memberName: string) => {
     if (!group) return;

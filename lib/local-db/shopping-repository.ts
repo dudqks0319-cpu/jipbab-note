@@ -4,6 +4,7 @@ import {
   putLocalRecords,
   readAllFromStore,
 } from "./index.ts";
+import { belongsToInventoryScope } from "./inventory-scope.ts";
 import {
   LOCAL_DB_STORES,
   type LocalDataScopeContext,
@@ -147,15 +148,11 @@ export async function ensureShoppingMigrated(): Promise<void> {
 }
 
 export function belongsToShoppingScope(
-  item: Pick<ShoppingItem, "deviceId" | "familyGroupId">,
+  item: Pick<LocalShoppingItem, "deviceId" | "userId" | "familyGroupId" | "familyCacheViewerId">,
   deviceId: string,
   scopeContext: LocalDataScopeContext,
 ): boolean {
-  if (scopeContext.scope === "family") {
-    return item.familyGroupId === scopeContext.familyGroupId;
-  }
-
-  return item.deviceId === deviceId && !item.familyGroupId;
+  return belongsToInventoryScope(item, deviceId, scopeContext);
 }
 
 export async function listLocalShoppingItems(
@@ -183,13 +180,9 @@ export async function replaceScopedLocalShoppingItems(
   nextScopedItems: LocalShoppingItem[],
 ): Promise<LocalShoppingItem[]> {
   await ensureShoppingMigrated();
-  const current = await readAllFromStore<LocalShoppingItem>(LOCAL_DB_STORES.shoppingItems);
-  const nextItems = [
-    ...nextScopedItems,
-    ...current.filter((item) => !belongsToShoppingScope(item, deviceId, scopeContext)),
-  ];
-  await putLocalRecords(LOCAL_DB_STORES.shoppingItems, nextItems);
-  return nextScopedItems.filter((item) => !item.deletedAt).sort(compareNewestFirst);
+  const scopedItems = nextScopedItems.filter((item) => belongsToShoppingScope(item, deviceId, scopeContext));
+  await putLocalRecords(LOCAL_DB_STORES.shoppingItems, scopedItems);
+  return scopedItems.filter((item) => !item.deletedAt).sort(compareNewestFirst);
 }
 
 export async function upsertLocalShoppingItem(record: LocalShoppingItem): Promise<LocalShoppingItem> {
