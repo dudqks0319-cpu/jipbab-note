@@ -6,6 +6,8 @@ import { type SupabaseClient } from "@supabase/supabase-js";
 import { v4 as uuidv4 } from "uuid";
 
 import { getDeviceId } from "@/lib/device-id";
+import { getCloudSession } from "@/lib/cloud-session";
+import { useCloudOwner } from "@/hooks/useCloudOwner";
 import { getSupabaseClient } from "@/lib/supabase";
 import type {
   CommunityCommentPayload,
@@ -20,6 +22,9 @@ import type {
 const POSTS_TABLE = "community_posts";
 const COMMENTS_TABLE = "community_comments";
 const LIKES_TABLE = "community_likes";
+const POST_COLUMNS = "id,user_id,author_name,title,content,created_at,updated_at";
+const COMMENT_COLUMNS = "id,post_id,user_id,author_name,content,created_at,updated_at";
+const LIKE_COLUMNS = "id,post_id,user_id,created_at";
 
 const LOCAL_POSTS_KEY = "jipbab-note-community-posts";
 const LOCAL_COMMENTS_KEY = "jipbab-note-community-comments";
@@ -106,9 +111,9 @@ function isMissingColumnError(value: unknown): boolean {
   return message.includes("column") && message.includes("does not exist");
 }
 
-function createCommunityClient(deviceId: string): SupabaseClient | null {
+async function createCommunityClient(createGuest = false): Promise<SupabaseClient | null> {
   try {
-    return getSupabaseClient({ deviceId });
+    return (await getCloudSession(createGuest))?.client ?? getSupabaseClient();
   } catch {
     return null;
   }
@@ -293,14 +298,14 @@ function isOwnedByViewer(record: { userId: string | null; deviceId: string }, vi
   if (viewer.userId) {
     return record.userId === viewer.userId;
   }
-  return record.deviceId === viewer.deviceId;
+  return record.userId === null && record.deviceId === viewer.deviceId;
 }
 
 function isLikeOfViewer(record: CommunityLikeRecord, viewer: CommunityViewer): boolean {
   if (viewer.userId) {
     return record.userId === viewer.userId;
   }
-  return record.deviceId === viewer.deviceId;
+  return record.userId === null && record.deviceId === viewer.deviceId;
 }
 
 function hydratePosts(
@@ -356,7 +361,7 @@ async function insertPostWithOptionalAuthor(
     author_name: string;
   },
 ): Promise<Record<string, unknown>> {
-  const firstAttempt = await client.from(POSTS_TABLE).insert(payload).select("*").single();
+  const firstAttempt = await client.from(POSTS_TABLE).insert(payload).select(POST_COLUMNS).single();
 
   if (!firstAttempt.error) {
     return (firstAttempt.data ?? {}) as Record<string, unknown>;
@@ -374,7 +379,7 @@ async function insertPostWithOptionalAuthor(
       title: payload.title,
       content: payload.content,
     })
-    .select("*")
+    .select(POST_COLUMNS)
     .single();
 
   if (fallbackAttempt.error) {
@@ -394,7 +399,7 @@ async function insertCommentWithOptionalAuthor(
     author_name: string;
   },
 ): Promise<Record<string, unknown>> {
-  const firstAttempt = await client.from(COMMENTS_TABLE).insert(payload).select("*").single();
+  const firstAttempt = await client.from(COMMENTS_TABLE).insert(payload).select(COMMENT_COLUMNS).single();
 
   if (!firstAttempt.error) {
     return (firstAttempt.data ?? {}) as Record<string, unknown>;
@@ -412,7 +417,7 @@ async function insertCommentWithOptionalAuthor(
       user_id: payload.user_id,
       content: payload.content,
     })
-    .select("*")
+    .select(COMMENT_COLUMNS)
     .single();
 
   if (fallbackAttempt.error) {
@@ -443,6 +448,7 @@ export interface UseCommunityResult {
 
 export function useCommunity(): UseCommunityResult {
   const deviceId = useMemo(() => getDeviceId(), []);
+  const ownerId = useCloudOwner();
 
   const [viewer, setViewer] = useState<CommunityViewer>({
     userId: null,
@@ -499,7 +505,7 @@ export function useCommunity(): UseCommunityResult {
     setLoading(true);
     setError(null);
 
-    const client = createCommunityClient(deviceId);
+    const client = await createCommunityClient();
     if (!client) {
       loadLocalFallback("Supabase 환경변수가 없어 로컬 모드로 동작합니다.");
       setLoading(false);
@@ -511,9 +517,9 @@ export function useCommunity(): UseCommunityResult {
       updateViewer(nextViewer);
 
       const [postsResult, commentsResult, likesResult] = await Promise.all([
-        client.from(POSTS_TABLE).select("*").order("created_at", { ascending: false }),
-        client.from(COMMENTS_TABLE).select("*").order("created_at", { ascending: true }),
-        client.from(LIKES_TABLE).select("*").order("created_at", { ascending: true }),
+        client.from(POSTS_TABLE).select(POST_COLUMNS).order("created_at", { ascending: false }),
+        client.from(COMMENTS_TABLE).select(COMMENT_COLUMNS).order("created_at", { ascending: true }),
+        client.from(LIKES_TABLE).select(LIKE_COLUMNS).order("created_at", { ascending: true }),
       ]);
 
       const firstError = postsResult.error ?? commentsResult.error ?? likesResult.error;
@@ -523,14 +529,14 @@ export function useCommunity(): UseCommunityResult {
 
       const nextState: UseCommunityState = {
         posts: (postsResult.data ?? [])
-          .filter((row): row is Record<string, unknown> => isRecord(row))
-          .map((row) => mapPostRow(row, deviceId)),
+          .filter((row) => isRecord(row))
+          .map((row) => mapPostRow(row, "")),
         comments: (commentsResult.data ?? [])
-          .filter((row): row is Record<string, unknown> => isRecord(row))
-          .map((row) => mapCommentRow(row, deviceId)),
+          .filter((row) => isRecord(row))
+          .map((row) => mapCommentRow(row, "")),
         likes: (likesResult.data ?? [])
-          .filter((row): row is Record<string, unknown> => isRecord(row))
-          .map((row) => mapLikeRow(row, deviceId)),
+          .filter((row) => isRecord(row))
+          .map((row) => mapLikeRow(row, "")),
       };
 
       commitState(nextState);
@@ -557,7 +563,7 @@ export function useCommunity(): UseCommunityResult {
       setWriting(true);
       setError(null);
 
-      const client = createCommunityClient(deviceId);
+      const client = await createCommunityClient(true);
 
       try {
         const actor = await resolveViewer(client, deviceId);
@@ -575,7 +581,7 @@ export function useCommunity(): UseCommunityResult {
           author_name: actor.authorName,
         });
 
-        const createdRecord = mapPostRow(inserted, actor.deviceId);
+        const createdRecord = mapPostRow(inserted, "");
         const nextState: UseCommunityState = {
           posts: [createdRecord, ...postsRef.current.filter((item) => item.id !== createdRecord.id)],
           comments: commentsRef.current,
@@ -643,7 +649,7 @@ export function useCommunity(): UseCommunityResult {
         return null;
       }
 
-      const client = createCommunityClient(deviceId);
+      const client = await createCommunityClient(true);
 
       try {
         if (!client) {
@@ -657,7 +663,7 @@ export function useCommunity(): UseCommunityResult {
             content: normalized.content,
           })
           .eq("id", postId)
-          .select("*")
+          .select(POST_COLUMNS)
           .maybeSingle();
 
         if (updateError) {
@@ -665,7 +671,7 @@ export function useCommunity(): UseCommunityResult {
         }
 
         const nextRecord = data && isRecord(data)
-          ? mapPostRow(data, actor.deviceId)
+          ? mapPostRow(data, "")
           : {
               ...targetPost,
               title: normalized.title,
@@ -709,7 +715,7 @@ export function useCommunity(): UseCommunityResult {
         setWriting(false);
       }
     },
-    [commitState, deviceId],
+    [commitState],
   );
 
   const deletePost = useCallback(
@@ -725,7 +731,7 @@ export function useCommunity(): UseCommunityResult {
         return false;
       }
 
-      const client = createCommunityClient(deviceId);
+      const client = await createCommunityClient(true);
 
       try {
         if (!client) {
@@ -776,7 +782,7 @@ export function useCommunity(): UseCommunityResult {
         setWriting(false);
       }
     },
-    [commitState, deviceId],
+    [commitState],
   );
 
   const createComment = useCallback(
@@ -790,7 +796,7 @@ export function useCommunity(): UseCommunityResult {
       setWriting(true);
       setError(null);
 
-      const client = createCommunityClient(deviceId);
+      const client = await createCommunityClient(true);
 
       try {
         const actor = await resolveViewer(client, deviceId);
@@ -808,7 +814,7 @@ export function useCommunity(): UseCommunityResult {
           author_name: actor.authorName,
         });
 
-        const createdRecord = mapCommentRow(inserted, actor.deviceId);
+        const createdRecord = mapCommentRow(inserted, "");
 
         const nextState: UseCommunityState = {
           posts: postsRef.current,
@@ -870,7 +876,7 @@ export function useCommunity(): UseCommunityResult {
         return false;
       }
 
-      const client = createCommunityClient(deviceId);
+      const client = await createCommunityClient(true);
 
       try {
         if (!client) {
@@ -911,7 +917,7 @@ export function useCommunity(): UseCommunityResult {
         setWriting(false);
       }
     },
-    [commitState, deviceId],
+    [commitState],
   );
 
   const toggleLike = useCallback(
@@ -921,26 +927,23 @@ export function useCommunity(): UseCommunityResult {
 
       const actor = viewerRef.current;
       const existingLocalLike = likesRef.current.find((like) => like.postId === postId && isLikeOfViewer(like, actor));
-      const client = createCommunityClient(deviceId);
+      const client = await createCommunityClient(true);
 
       try {
         if (!client) {
           throw new Error("Supabase client 없음");
         }
 
-        let query = client.from(LIKES_TABLE).select("*").eq("post_id", postId).limit(1);
-        if (actor.userId) {
-          query = query.eq("user_id", actor.userId);
-        } else {
-          query = query.eq("device_id", actor.deviceId).is("user_id", null);
-        }
+        if (!actor.userId) throw new Error("클라우드 게스트 인증이 필요해요.");
+        const query = client.from(LIKES_TABLE).select(LIKE_COLUMNS)
+          .eq("post_id", postId).eq("user_id", actor.userId).limit(1);
 
         const { data: existingRows, error: selectError } = await query;
         if (selectError) {
           throw selectError;
         }
 
-        const existingRemoteLike = (existingRows ?? []).find((row): row is Record<string, unknown> => isRecord(row));
+        const existingRemoteLike = (existingRows ?? []).find((row) => isRecord(row));
 
         if (existingRemoteLike) {
           const { error: deleteError } = await client
@@ -971,7 +974,7 @@ export function useCommunity(): UseCommunityResult {
             device_id: actor.deviceId,
             user_id: actor.userId,
           })
-          .select("*")
+          .select(LIKE_COLUMNS)
           .single();
 
         if (insertError) {
@@ -979,7 +982,7 @@ export function useCommunity(): UseCommunityResult {
         }
 
         const nextLike = isRecord(insertedLike)
-          ? mapLikeRow(insertedLike, actor.deviceId)
+          ? mapLikeRow(insertedLike, "")
           : {
               id: uuidv4(),
               postId,
@@ -1035,63 +1038,12 @@ export function useCommunity(): UseCommunityResult {
         setWriting(false);
       }
     },
-    [commitState, deviceId],
+    [commitState],
   );
 
   useEffect(() => {
-    const client = createCommunityClient(deviceId);
-    if (!client) {
-      updateViewer({
-        userId: null,
-        deviceId,
-        authorName: "익명 집밥러",
-      });
-      return;
-    }
-
-    let isMounted = true;
-
-    const syncViewer = async () => {
-      const nextViewer = await resolveViewer(client, deviceId);
-      if (!isMounted) {
-        return;
-      }
-      updateViewer(nextViewer);
-    };
-
-    void syncViewer();
-
-    const { data: subscription } = client.auth.onAuthStateChange((_event, session) => {
-      const nextUser = session?.user;
-
-      if (!nextUser) {
-        updateViewer({
-          userId: null,
-          deviceId,
-          authorName: "익명 집밥러",
-        });
-        return;
-      }
-
-      updateViewer({
-        userId: nextUser.id,
-        deviceId,
-        authorName: resolveAuthorNameFromMetadata({
-          email: nextUser.email,
-          user_metadata: nextUser.user_metadata,
-        }),
-      });
-    });
-
-    return () => {
-      isMounted = false;
-      subscription.subscription.unsubscribe();
-    };
-  }, [deviceId, updateViewer]);
-
-  useEffect(() => {
     void refreshCommunity();
-  }, [refreshCommunity]);
+  }, [ownerId, refreshCommunity]);
 
   const hydratedPosts = useMemo(
     () => hydratePosts(posts, comments, likes, viewer),

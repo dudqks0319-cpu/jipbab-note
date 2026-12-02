@@ -6,7 +6,9 @@ import { v4 as uuidv4 } from "uuid";
 
 import { getDeviceId } from "@/lib/device-id";
 import { INGREDIENT_SYNC_TIMEOUT_MS, mergeIngredientRecords, withTimeout } from "@/lib/ingredient-sync";
-import { getSupabaseClient } from "@/lib/supabase";
+import { NoCloudSessionError, requireCloudSession } from "@/lib/cloud-session";
+import { belongsToPrivateCache, replacePrivateCache } from "@/lib/private-cache";
+import { useCloudOwner } from "@/hooks/useCloudOwner";
 import { toDateOnlyString } from "@/lib/utils";
 import type {
   IngredientFormPayload,
@@ -94,7 +96,7 @@ function rowToRecord(row: RawIngredientRow): IngredientRecord {
   };
 }
 
-function safeReadLocalIngredients(deviceId: string): IngredientRecord[] {
+function readStoredIngredients(): IngredientRecord[] {
   if (typeof window === "undefined") {
     return [];
   }
@@ -122,39 +124,43 @@ function safeReadLocalIngredients(deviceId: string): IngredientRecord[] {
           typeof item.deviceId === "string" &&
           typeof item.name === "string"
         );
-      })
-      .filter((item) => item.deviceId === deviceId);
+      });
   } catch {
     return [];
   }
 }
 
-function safeWriteLocalIngredients(nextItems: IngredientRecord[]): void {
+function safeReadLocalIngredients(deviceId: string, userId: string | null) {
+  return readStoredIngredients().filter((item) => belongsToPrivateCache(item, deviceId, userId));
+}
+
+function safeWriteLocalIngredients(nextItems: IngredientRecord[], deviceId: string, userId: string | null): void {
   if (typeof window === "undefined") {
     return;
   }
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextItems));
+  const records = replacePrivateCache(readStoredIngredients(), nextItems, deviceId, userId);
+  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
 }
 
 function upsertLocalIngredient(nextItem: IngredientRecord): IngredientRecord[] {
-  const current = safeReadLocalIngredients(nextItem.deviceId);
+  const current = safeReadLocalIngredients(nextItem.deviceId, nextItem.userId);
   const index = current.findIndex((item) => item.id === nextItem.id);
   if (index === -1) {
     const next = [nextItem, ...current];
-    safeWriteLocalIngredients(next);
+    safeWriteLocalIngredients(next, nextItem.deviceId, nextItem.userId);
     return next;
   }
 
   const next = [...current];
   next[index] = nextItem;
-  safeWriteLocalIngredients(next);
+  safeWriteLocalIngredients(next, nextItem.deviceId, nextItem.userId);
   return next;
 }
 
-function removeLocalIngredient(deviceId: string, ingredientId: string): IngredientRecord[] {
-  const current = safeReadLocalIngredients(deviceId);
+function removeLocalIngredient(deviceId: string, userId: string | null, ingredientId: string): IngredientRecord[] {
+  const current = safeReadLocalIngredients(deviceId, userId);
   const next = current.filter((item) => item.id !== ingredientId);
-  safeWriteLocalIngredients(next);
+  safeWriteLocalIngredients(next, deviceId, userId);
   return next;
 }
 
@@ -265,23 +271,25 @@ function normalizeIngredientKey(name: string): string {
 
 export function useIngredients(): UseIngredientsResult {
   const deviceId = useMemo(() => getDeviceId(), []);
+  const ownerId = useCloudOwner();
   const [ingredients, setIngredients] = useState<IngredientRecord[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<IngredientQueryError | null>(null);
   const [source, setSource] = useState<IngredientDataSource>("local");
 
   const listIngredients = useCallback(async (): Promise<IngredientRecord[]> => {
-    const localFallback = safeReadLocalIngredients(deviceId);
-    if (localFallback.length > 0) {
-      setIngredients(localFallback);
-    }
+    let userId = ownerId;
+    let localFallback = safeReadLocalIngredients(deviceId, userId);
+    setIngredients(localFallback);
     setLoading(localFallback.length === 0);
     setError(null);
 
     try {
-      const client = getSupabaseClient({ deviceId });
+      const { client, session } = await requireCloudSession();
+      userId = session.user.id;
+      localFallback = safeReadLocalIngredients(deviceId, userId);
       const { data, error: queryError } = await withTimeout(
-        Promise.resolve(client.from("ingredients").select("*").order("created_at", { ascending: false })),
+        Promise.resolve(client.from("ingredients").select("*").eq("user_id", userId).order("created_at", { ascending: false })),
         INGREDIENT_SYNC_TIMEOUT_MS,
         "재료 목록 동기화 시간이 초과되었습니다.",
       );
@@ -294,14 +302,14 @@ export function useIngredients(): UseIngredientsResult {
       const merged = mergeIngredientRecords(localFallback, mapped);
       setIngredients(merged);
       setSource("supabase");
-      safeWriteLocalIngredients(merged);
+      safeWriteLocalIngredients(merged, deviceId, userId);
       return merged;
     } catch (caught) {
-      const fallback = safeReadLocalIngredients(deviceId);
+      const fallback = safeReadLocalIngredients(deviceId, userId);
       setIngredients(fallback);
       setSource("local");
-      if (fallback.length > 0) {
-        console.warn("재료 목록 로컬 표시로 전환", caught);
+      if (fallback.length > 0 || caught instanceof NoCloudSessionError) {
+        if (!(caught instanceof NoCloudSessionError)) console.warn("재료 목록 로컬 표시로 전환", caught);
         setError(null);
       } else {
         setError(makeError(caught instanceof Error ? caught.message : "재료 목록 조회 실패", "supabase"));
@@ -310,47 +318,48 @@ export function useIngredients(): UseIngredientsResult {
     } finally {
       setLoading(false);
     }
-  }, [deviceId]);
+  }, [deviceId, ownerId]);
 
   const fetchIngredient = useCallback(
     async (ingredientId: string): Promise<IngredientRecord | null> => {
       setLoading(true);
       setError(null);
+      let userId = ownerId;
 
       try {
-        const client = getSupabaseClient({ deviceId });
+        const { client, session } = await requireCloudSession();
+        userId = session.user.id;
         const { data, error: queryError } = await client
           .from("ingredients")
           .select("*")
-          .eq("id", ingredientId)
+          .eq("id", ingredientId).eq("user_id", userId)
           .maybeSingle();
 
         if (queryError) {
           throw queryError;
         }
 
-        return data ? rowToRecord(data as RawIngredientRow) : null;
+        return data ? rowToRecord(data as RawIngredientRow) : safeReadLocalIngredients(deviceId, userId).find((item) => item.id === ingredientId) ?? null;
       } catch (caught) {
-        const fallback = safeReadLocalIngredients(deviceId).find((item) => item.id === ingredientId) ?? null;
+        const fallback = safeReadLocalIngredients(deviceId, userId).find((item) => item.id === ingredientId) ?? null;
         setError(makeError(caught instanceof Error ? caught.message : "재료 단건 조회 실패", "supabase"));
         return fallback;
       } finally {
         setLoading(false);
       }
     },
-    [deviceId],
+    [deviceId, ownerId],
   );
 
   const addIngredient = useCallback(
     async (payload: IngredientFormPayload): Promise<IngredientRecord> => {
       setLoading(true);
       setError(null);
-      let userId: string | null = null;
+      let userId = ownerId;
 
       try {
-        const client = getSupabaseClient({ deviceId });
-        const { data: authData } = await client.auth.getUser();
-        userId = authData.user?.id ?? null;
+        const { client, session } = await requireCloudSession(true);
+        userId = session.user.id;
 
         const insertPayload = toInsertPayload(deviceId, payload, userId);
         const { data, error: queryError } = await client
@@ -374,29 +383,31 @@ export function useIngredients(): UseIngredientsResult {
         setIngredients(nextItems);
         setSource("local");
         // Supabase가 지연되어도 로컬 저장이 성공하면 사용자는 성공 플로우를 유지합니다.
-        console.warn("재료 로컬 저장으로 전환", caught);
+        if (!(caught instanceof NoCloudSessionError)) console.warn("재료 로컬 저장으로 전환", caught);
         setError(null);
         return nextLocal;
       } finally {
         setLoading(false);
       }
     },
-    [deviceId],
+    [deviceId, ownerId],
   );
 
   const updateIngredient = useCallback(
     async (ingredientId: string, payload: IngredientFormPayload): Promise<IngredientRecord | null> => {
       setLoading(true);
       setError(null);
+      let userId = ownerId;
 
       try {
-        const client = getSupabaseClient({ deviceId });
+        const { client, session } = await requireCloudSession();
+        userId = session.user.id;
         const updatePayload = toUpdatePayload(payload);
 
         const { data, error: queryError } = await client
           .from("ingredients")
           .update(updatePayload)
-          .eq("id", ingredientId)
+          .eq("id", ingredientId).eq("user_id", userId)
           .select("*")
           .maybeSingle();
 
@@ -404,9 +415,7 @@ export function useIngredients(): UseIngredientsResult {
           throw queryError;
         }
 
-        if (!data) {
-          return null;
-        }
+        if (!data) throw new Error("클라우드에서 재료를 찾지 못했어요.");
 
         const nextRecord = rowToRecord(data as RawIngredientRow);
         setIngredients((prev) => prev.map((item) => (item.id === ingredientId ? nextRecord : item)));
@@ -414,7 +423,7 @@ export function useIngredients(): UseIngredientsResult {
         upsertLocalIngredient(nextRecord);
         return nextRecord;
       } catch (caught) {
-        const current = safeReadLocalIngredients(deviceId);
+        const current = safeReadLocalIngredients(deviceId, userId);
         const target = current.find((item) => item.id === ingredientId);
         if (!target) {
           setError(makeError(caught instanceof Error ? caught.message : "재료 수정 실패", "supabase"));
@@ -446,24 +455,26 @@ export function useIngredients(): UseIngredientsResult {
         const nextItems = upsertLocalIngredient(nextRecord);
         setIngredients(nextItems);
         setSource("local");
-        console.warn("재료 수정 로컬 저장으로 전환", caught);
+        if (!(caught instanceof NoCloudSessionError)) console.warn("재료 수정 로컬 저장으로 전환", caught);
         setError(null);
         return nextRecord;
       } finally {
         setLoading(false);
       }
     },
-    [deviceId],
+    [deviceId, ownerId],
   );
 
   const deleteIngredient = useCallback(
     async (ingredientId: string): Promise<boolean> => {
       setLoading(true);
       setError(null);
+      let userId = ownerId;
 
       try {
-        const client = getSupabaseClient({ deviceId });
-        const { error: queryError } = await client.from("ingredients").delete().eq("id", ingredientId);
+        const { client, session } = await requireCloudSession();
+        userId = session.user.id;
+        const { error: queryError } = await client.from("ingredients").delete().eq("id", ingredientId).eq("user_id", userId);
 
         if (queryError) {
           throw queryError;
@@ -471,20 +482,20 @@ export function useIngredients(): UseIngredientsResult {
 
         setIngredients((prev) => prev.filter((item) => item.id !== ingredientId));
         setSource("supabase");
-        removeLocalIngredient(deviceId, ingredientId);
+        removeLocalIngredient(deviceId, userId, ingredientId);
         return true;
       } catch (caught) {
-        const nextItems = removeLocalIngredient(deviceId, ingredientId);
+        const nextItems = removeLocalIngredient(deviceId, userId, ingredientId);
         setIngredients(nextItems);
         setSource("local");
-        console.warn("재료 삭제 로컬 저장으로 전환", caught);
+        if (!(caught instanceof NoCloudSessionError)) console.warn("재료 삭제 로컬 저장으로 전환", caught);
         setError(null);
         return true;
       } finally {
         setLoading(false);
       }
     },
-    [deviceId],
+    [deviceId, ownerId],
   );
 
   useEffect(() => {
@@ -492,7 +503,7 @@ export function useIngredients(): UseIngredientsResult {
   }, [listIngredients]);
 
   return {
-    ingredients: ingredients.filter(
+    ingredients: ingredients.filter((item) => belongsToPrivateCache(item, deviceId, ownerId)).filter(
       (item, index, list) =>
         list.findIndex((target) => normalizeIngredientKey(target.name) === normalizeIngredientKey(item.name)) === index,
     ),

@@ -6,9 +6,9 @@ import { Heart, MessageCircle, RefreshCw, Send, ShieldCheck, Trash2 } from 'luci
 
 import { useCommunity } from '@/hooks/useCommunity'
 import { useIngredients } from '@/hooks/useIngredients'
-import { getDeviceId } from '@/lib/device-id'
+
 import { isCommunityEnabled } from '@/lib/release-flags'
-import { getSupabaseClient } from '@/lib/supabase'
+import { requireCloudSession } from '@/lib/cloud-session'
 
 function extractFirstUrl(value: string): string | null {
   const match = value.match(/https?:\/\/[^\s]+/i)
@@ -83,10 +83,9 @@ function CommunityEnabledPage() {
     }
 
     try {
-      const deviceId = getDeviceId()
-      const client = getSupabaseClient({ deviceId })
+      const { client, session } = await requireCloudSession(true)
       const extension = imageFile.name.split('.').pop()?.toLowerCase() || 'jpg'
-      const filePath = `${deviceId}/${Date.now()}-${crypto.randomUUID()}.${extension}`
+      const filePath = `${session.user.id}/${Date.now()}-${crypto.randomUUID()}.${extension}`
       const { error: uploadError } = await client.storage
         .from('community-images')
         .upload(filePath, imageFile, {

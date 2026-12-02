@@ -131,25 +131,24 @@ test("useAuth reuses the shared Supabase client factory", () => {
   const source = readFileSync(new URL("../hooks/useAuth.ts", import.meta.url), "utf8");
 
   assert.match(source, /import \{ getSupabaseClient \} from "@\/lib\/supabase";/);
-  assert.match(source, /return getSupabaseClient\(\{ deviceId \}\);/);
+  assert.match(source, /return getSupabaseClient\(\);/);
   assert.doesNotMatch(source, /createClient\(/);
   assert.doesNotMatch(source, /authClientCache/);
 });
 
-test("browser Supabase client is a singleton and injects device id per request", () => {
+test("account and guest authentication use separate sessions without a device header", () => {
   const source = readFileSync(new URL("../lib/supabase.ts", import.meta.url), "utf8");
-
-  assert.match(source, /let clientCache: SupabaseClient \| null = null;/);
-  assert.match(source, /let latestDeviceId: string \| null = null;/);
-  assert.match(source, /headers\.set\("x-device-id", latestDeviceId\);/);
-  assert.doesNotMatch(source, /new Map<string, SupabaseClient>/);
+  const sessionSource = readFileSync(new URL("../lib/cloud-session.ts", import.meta.url), "utf8");
+  assert.match(source, /storageKey: `jipbab-guest-/);
+  assert.doesNotMatch(source, /x-device-id/);
+  assert.match(sessionSource, /auth\.signInAnonymously\(\)/);
 });
 
 test("community hook uses the shared Supabase client factory", () => {
   const source = readFileSync(new URL("../hooks/useCommunity.ts", import.meta.url), "utf8");
 
   assert.match(source, /import \{ getSupabaseClient \} from "@\/lib\/supabase";/);
-  assert.match(source, /return getSupabaseClient\(\{ deviceId \}\);/);
+  assert.match(source, /getCloudSession\(createGuest\)/);
   assert.doesNotMatch(source, /createClient\(/);
   assert.doesNotMatch(source, /communityClientCache/);
 });
