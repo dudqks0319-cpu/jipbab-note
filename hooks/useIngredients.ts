@@ -1,12 +1,10 @@
 // 재료 목록 CRUD를 Supabase 우선 + localStorage 폴백으로 제공하는 훅입니다.
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback } from "react";
 import { v4 as uuidv4 } from "uuid";
 
-import { getDeviceId } from "@/lib/device-id";
-import { INGREDIENT_SYNC_TIMEOUT_MS, mergeIngredientRecords, withTimeout } from "@/lib/ingredient-sync";
-import { getSupabaseClient } from "@/lib/supabase";
+import { useInventory, type InventoryConfig } from "./useInventory";
 import { toDateOnlyString } from "@/lib/utils";
 import type {
   IngredientFormPayload,
@@ -14,7 +12,6 @@ import type {
   IngredientQueryError,
   IngredientRecord,
   IngredientStorageType,
-  IngredientUpdatePayload,
 } from "@/types";
 
 const STORAGE_KEY = "jipbab-note-ingredients";
@@ -94,70 +91,6 @@ function rowToRecord(row: RawIngredientRow): IngredientRecord {
   };
 }
 
-function safeReadLocalIngredients(deviceId: string): IngredientRecord[] {
-  if (typeof window === "undefined") {
-    return [];
-  }
-
-  const raw = window.localStorage.getItem(STORAGE_KEY);
-  if (!raw) {
-    return [];
-  }
-
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .filter((item): item is IngredientRecord => {
-        return (
-          typeof item === "object" &&
-          item !== null &&
-          "id" in item &&
-          "deviceId" in item &&
-          "name" in item &&
-          typeof item.id === "string" &&
-          typeof item.deviceId === "string" &&
-          typeof item.name === "string"
-        );
-      })
-      .filter((item) => item.deviceId === deviceId);
-  } catch {
-    return [];
-  }
-}
-
-function safeWriteLocalIngredients(nextItems: IngredientRecord[]): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextItems));
-}
-
-function upsertLocalIngredient(nextItem: IngredientRecord): IngredientRecord[] {
-  const current = safeReadLocalIngredients(nextItem.deviceId);
-  const index = current.findIndex((item) => item.id === nextItem.id);
-  if (index === -1) {
-    const next = [nextItem, ...current];
-    safeWriteLocalIngredients(next);
-    return next;
-  }
-
-  const next = [...current];
-  next[index] = nextItem;
-  safeWriteLocalIngredients(next);
-  return next;
-}
-
-function removeLocalIngredient(deviceId: string, ingredientId: string): IngredientRecord[] {
-  const current = safeReadLocalIngredients(deviceId);
-  const next = current.filter((item) => item.id !== ingredientId);
-  safeWriteLocalIngredients(next);
-  return next;
-}
-
 function toInsertPayload(
   deviceId: string,
   payload: IngredientFormPayload,
@@ -168,29 +101,6 @@ function toInsertPayload(
   return {
     device_id: deviceId,
     user_id: userId,
-    name: normalized.name,
-    category: normalized.category,
-    storage_type: normalized.storageType,
-    quantity: normalized.quantity,
-    expiry_date: normalized.expiryDate,
-    purchase_date: normalized.purchaseDate,
-    opened_at: normalized.openedAt,
-    storage_location: normalized.storageLocation,
-    unit_price: normalized.unitPrice,
-    purchase_place: normalized.purchasePlace,
-    consumed_at: normalized.consumedAt,
-    discarded_at: normalized.discardedAt,
-    repeat_purchase: normalized.repeatPurchase,
-    barcode: normalized.barcode,
-    image_url: normalized.imageUrl,
-    memo: normalized.memo,
-  };
-}
-
-function toUpdatePayload(payload: IngredientFormPayload): IngredientUpdatePayload {
-  const normalized = normalizeFormPayload(payload);
-
-  return {
     name: normalized.name,
     category: normalized.category,
     storage_type: normalized.storageType,
@@ -243,15 +153,13 @@ function makeLocalRecord(
   };
 }
 
-function makeError(message: string, source: IngredientQueryError["source"]): IngredientQueryError {
-  return { message, source };
-}
-
 export interface UseIngredientsResult {
   ingredients: IngredientRecord[];
   loading: boolean;
   error: IngredientQueryError | null;
   source: IngredientDataSource;
+  recoverableCount: number;
+  recoverLocalIngredients: () => Promise<void>;
   listIngredients: () => Promise<IngredientRecord[]>;
   fetchIngredient: (ingredientId: string) => Promise<IngredientRecord | null>;
   addIngredient: (payload: IngredientFormPayload) => Promise<IngredientRecord>;
@@ -263,243 +171,43 @@ function normalizeIngredientKey(name: string): string {
   return name.trim().toLowerCase().replace(/\s+/g, "");
 }
 
+const ingredientConfig: InventoryConfig<IngredientRecord> = {
+  key: STORAGE_KEY,
+  table: "ingredients",
+  fromRow: row => rowToRecord(row as unknown as RawIngredientRow),
+  toRow: record => ({ ...toInsertPayload(record.deviceId, record, record.userId) }),
+};
+
 export function useIngredients(): UseIngredientsResult {
-  const deviceId = useMemo(() => getDeviceId(), []);
-  const [ingredients, setIngredients] = useState<IngredientRecord[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<IngredientQueryError | null>(null);
-  const [source, setSource] = useState<IngredientDataSource>("local");
-
-  const listIngredients = useCallback(async (): Promise<IngredientRecord[]> => {
-    const localFallback = safeReadLocalIngredients(deviceId);
-    if (localFallback.length > 0) {
-      setIngredients(localFallback);
-    }
-    setLoading(localFallback.length === 0);
-    setError(null);
-
-    try {
-      const client = getSupabaseClient({ deviceId });
-      const { data, error: queryError } = await withTimeout(
-        Promise.resolve(client.from("ingredients").select("*").order("created_at", { ascending: false })),
-        INGREDIENT_SYNC_TIMEOUT_MS,
-        "재료 목록 동기화 시간이 초과되었습니다.",
-      );
-
-      if (queryError) {
-        throw queryError;
-      }
-
-      const mapped = (data ?? []).map((row) => rowToRecord(row as RawIngredientRow));
-      const merged = mergeIngredientRecords(localFallback, mapped);
-      setIngredients(merged);
-      setSource("supabase");
-      safeWriteLocalIngredients(merged);
-      return merged;
-    } catch (caught) {
-      const fallback = safeReadLocalIngredients(deviceId);
-      setIngredients(fallback);
-      setSource("local");
-      if (fallback.length > 0) {
-        console.warn("재료 목록 로컬 표시로 전환", caught);
-        setError(null);
-      } else {
-        setError(makeError(caught instanceof Error ? caught.message : "재료 목록 조회 실패", "supabase"));
-      }
-      return fallback;
-    } finally {
-      setLoading(false);
-    }
-  }, [deviceId]);
-
-  const fetchIngredient = useCallback(
-    async (ingredientId: string): Promise<IngredientRecord | null> => {
-      setLoading(true);
-      setError(null);
-
-      try {
-        const client = getSupabaseClient({ deviceId });
-        const { data, error: queryError } = await client
-          .from("ingredients")
-          .select("*")
-          .eq("id", ingredientId)
-          .maybeSingle();
-
-        if (queryError) {
-          throw queryError;
-        }
-
-        return data ? rowToRecord(data as RawIngredientRow) : null;
-      } catch (caught) {
-        const fallback = safeReadLocalIngredients(deviceId).find((item) => item.id === ingredientId) ?? null;
-        setError(makeError(caught instanceof Error ? caught.message : "재료 단건 조회 실패", "supabase"));
-        return fallback;
-      } finally {
-        setLoading(false);
-      }
-    },
-    [deviceId],
-  );
-
-  const addIngredient = useCallback(
-    async (payload: IngredientFormPayload): Promise<IngredientRecord> => {
-      setLoading(true);
-      setError(null);
-      let userId: string | null = null;
-
-      try {
-        const client = getSupabaseClient({ deviceId });
-        const { data: authData } = await client.auth.getUser();
-        userId = authData.user?.id ?? null;
-
-        const insertPayload = toInsertPayload(deviceId, payload, userId);
-        const { data, error: queryError } = await client
-          .from("ingredients")
-          .insert(insertPayload)
-          .select("*")
-          .single();
-
-        if (queryError) {
-          throw queryError;
-        }
-
-        const nextRecord = rowToRecord(data as RawIngredientRow);
-        setIngredients((prev) => [nextRecord, ...prev]);
-        setSource("supabase");
-        upsertLocalIngredient(nextRecord);
-        return nextRecord;
-      } catch (caught) {
-        const nextLocal = makeLocalRecord(deviceId, payload, userId);
-        const nextItems = upsertLocalIngredient(nextLocal);
-        setIngredients(nextItems);
-        setSource("local");
-        // Supabase가 지연되어도 로컬 저장이 성공하면 사용자는 성공 플로우를 유지합니다.
-        console.warn("재료 로컬 저장으로 전환", caught);
-        setError(null);
-        return nextLocal;
-      } finally {
-        setLoading(false);
-      }
-    },
-    [deviceId],
-  );
-
-  const updateIngredient = useCallback(
-    async (ingredientId: string, payload: IngredientFormPayload): Promise<IngredientRecord | null> => {
-      setLoading(true);
-      setError(null);
-
-      try {
-        const client = getSupabaseClient({ deviceId });
-        const updatePayload = toUpdatePayload(payload);
-
-        const { data, error: queryError } = await client
-          .from("ingredients")
-          .update(updatePayload)
-          .eq("id", ingredientId)
-          .select("*")
-          .maybeSingle();
-
-        if (queryError) {
-          throw queryError;
-        }
-
-        if (!data) {
-          return null;
-        }
-
-        const nextRecord = rowToRecord(data as RawIngredientRow);
-        setIngredients((prev) => prev.map((item) => (item.id === ingredientId ? nextRecord : item)));
-        setSource("supabase");
-        upsertLocalIngredient(nextRecord);
-        return nextRecord;
-      } catch (caught) {
-        const current = safeReadLocalIngredients(deviceId);
-        const target = current.find((item) => item.id === ingredientId);
-        if (!target) {
-          setError(makeError(caught instanceof Error ? caught.message : "재료 수정 실패", "supabase"));
-          return null;
-        }
-
-        const normalized = normalizeFormPayload(payload);
-        const nextRecord: IngredientRecord = {
-          ...target,
-          name: normalized.name,
-          category: normalized.category ?? null,
-          storageType: normalized.storageType ?? DEFAULT_STORAGE_TYPE,
-          quantity: normalized.quantity ?? null,
-          expiryDate: normalized.expiryDate ?? null,
-          purchaseDate: normalized.purchaseDate ?? null,
-          openedAt: normalized.openedAt ?? null,
-          storageLocation: normalized.storageLocation ?? null,
-          unitPrice: normalized.unitPrice ?? null,
-          purchasePlace: normalized.purchasePlace ?? null,
-          consumedAt: normalized.consumedAt ?? null,
-          discardedAt: normalized.discardedAt ?? null,
-          repeatPurchase: normalized.repeatPurchase ?? false,
-          barcode: normalized.barcode ?? null,
-          imageUrl: normalized.imageUrl ?? null,
-          memo: normalized.memo ?? null,
-          updatedAt: new Date().toISOString(),
-        };
-
-        const nextItems = upsertLocalIngredient(nextRecord);
-        setIngredients(nextItems);
-        setSource("local");
-        console.warn("재료 수정 로컬 저장으로 전환", caught);
-        setError(null);
-        return nextRecord;
-      } finally {
-        setLoading(false);
-      }
-    },
-    [deviceId],
-  );
-
-  const deleteIngredient = useCallback(
-    async (ingredientId: string): Promise<boolean> => {
-      setLoading(true);
-      setError(null);
-
-      try {
-        const client = getSupabaseClient({ deviceId });
-        const { error: queryError } = await client.from("ingredients").delete().eq("id", ingredientId);
-
-        if (queryError) {
-          throw queryError;
-        }
-
-        setIngredients((prev) => prev.filter((item) => item.id !== ingredientId));
-        setSource("supabase");
-        removeLocalIngredient(deviceId, ingredientId);
-        return true;
-      } catch (caught) {
-        const nextItems = removeLocalIngredient(deviceId, ingredientId);
-        setIngredients(nextItems);
-        setSource("local");
-        console.warn("재료 삭제 로컬 저장으로 전환", caught);
-        setError(null);
-        return true;
-      } finally {
-        setLoading(false);
-      }
-    },
-    [deviceId],
-  );
-
-  useEffect(() => {
-    void listIngredients();
-  }, [listIngredients]);
-
+  const inventory = useInventory(ingredientConfig);
+  const addIngredient = useCallback(async (payload: IngredientFormPayload) => {
+    const scope = inventory.requireScope();
+    const record = makeLocalRecord(scope.deviceId, payload, scope.userId);
+    return await inventory.put(record, true) ?? record;
+  }, [inventory.requireScope, inventory.put]);
+  const updateIngredient = useCallback(async (id: string, payload: IngredientFormPayload): Promise<IngredientRecord | null> => {
+    const current = inventory.readCurrent().find(row => row.id === id);
+    if (!current) return null;
+    const next = { ...current, ...normalizeFormPayload(payload), updatedAt: new Date().toISOString() };
+    return inventory.put(next);
+  }, [inventory.readCurrent, inventory.put]);
+  const deleteIngredient = useCallback(async (id: string) => {
+    await inventory.remove([id]);
+    return true;
+  }, [inventory.remove]);
+  const fetchIngredient = useCallback(async (id: string) => {
+    const records = await inventory.refresh();
+    return records.find(row => row.id === id) ?? null;
+  }, [inventory.refresh]);
   return {
-    ingredients: ingredients.filter(
-      (item, index, list) =>
-        list.findIndex((target) => normalizeIngredientKey(target.name) === normalizeIngredientKey(item.name)) === index,
-    ),
-    loading,
-    error,
-    source,
-    listIngredients,
+    ingredients: inventory.records.filter((item, index, list) =>
+      list.findIndex(target => normalizeIngredientKey(target.name) === normalizeIngredientKey(item.name)) === index),
+    loading: inventory.loading,
+    error: inventory.error,
+    source: inventory.source,
+    recoverableCount: inventory.recoveryCount,
+    recoverLocalIngredients: inventory.recover,
+    listIngredients: inventory.refresh,
     fetchIngredient,
     addIngredient,
     updateIngredient,

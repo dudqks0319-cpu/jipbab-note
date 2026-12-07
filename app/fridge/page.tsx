@@ -78,7 +78,7 @@ function buildFutureDate(days: number): string {
 }
 
 export default function FridgePage() {
-  const { ingredients, loading, error, source, addIngredient, updateIngredient, deleteIngredient, listIngredients } = useIngredients()
+  const { ingredients, loading, error, source, addIngredient, updateIngredient, deleteIngredient, listIngredients, recoverableCount, recoverLocalIngredients } = useIngredients()
   const { settings } = useAppSettings()
   const isAppStoreDemo = useDemoMode()
   const [activeTab, setActiveTab] = useState<string>('전체')
@@ -517,9 +517,21 @@ export default function FridgePage() {
         ) : null}
         {!isAppStoreDemo && source === 'local' ? (
           <p className="mt-3 rounded-[14px] border border-[#f6d7b8] bg-[#fff7ed] px-3 py-2 text-[11px] font-bold leading-relaxed text-[#9a4f14]">
-            현재 냉장고 데이터가 이 기기에만 저장되는 로컬 모드입니다. 로그인/네트워크 복구 후 새로고침해 클라우드 동기화 상태를 확인하세요.
+            서버에 보내지 못한 변경은 이 계정의 기기 보관본에 남습니다. 연결이 돌아오면 자동으로 다시 전송합니다.
           </p>
         ) : null}
+
+        {!isAppStoreDemo && recoverableCount > 0 ? (
+          <div className="mt-3 rounded-[14px] border border-[#f6d7b8] bg-[#fff7ed] p-3 text-[12px] text-[#9a4f14]">
+            <p>서버에서 확인하지 못한 이전 재료 {recoverableCount}개를 별도로 보관했습니다. 다른 기기에서 지운 항목일 수도 있어 자동으로 다시 추가하지 않았습니다.</p>
+            <button type="button" disabled={loading} className="mt-2 font-bold underline" onClick={() => {
+              if (window.confirm(`보관된 재료 ${recoverableCount}개를 현재 냉장고에 복구할까요? 서버에 없는 항목은 다시 추가됩니다.`)) {
+                void recoverLocalIngredients().catch(() => setSaveMessage('복구하지 못했습니다. 보관본은 유지됩니다.'))
+              }
+            }}>보관 재료 복구</button>
+          </div>
+        ) : null}
+        {!isAppStoreDemo && error && ingredients.length > 0 ? <p role="alert" className="mt-3 text-sm text-rose-600">{error.message}</p> : null}
 
         <div className="mt-3 grid grid-cols-4 gap-2">
           {storageTabs.map((tab) => (
@@ -560,7 +572,7 @@ export default function FridgePage() {
             <div className="h-10 w-10 animate-spin rounded-full border-[3px] border-mint-300 border-t-transparent" />
             <p className="mt-3 text-sm text-gray-400">불러오는 중...</p>
           </div>
-        ) : error && !isAppStoreDemo ? (
+        ) : error && !isAppStoreDemo && ingredients.length === 0 ? (
           <div className="rounded-3xl bg-rose-50 p-4 text-center text-sm text-rose-500">{error.message}</div>
         ) : sortedIngredients.length === 0 ? (
           <div className="flex flex-col items-center py-16">
@@ -1087,3 +1099,4 @@ function FridgeStat({
     </div>
   )
 }
+

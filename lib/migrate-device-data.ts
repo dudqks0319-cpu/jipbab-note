@@ -2,6 +2,7 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { getDeviceId } from "@/lib/device-id";
+import { preserveGuestInventoryForAccount } from "@/lib/inventory-cache";
 import type { DeviceDataMigrationResult, DeviceDataMigrationTableResult } from "@/types";
 
 interface MigrateDeviceDataOptions {
@@ -212,6 +213,12 @@ export async function migrateDeviceData(options: MigrateDeviceDataOptions): Prom
     localMigratedCount += migrateLocalStorageKey(key, resolvedDeviceId, options.userId);
   }
 
+  if (typeof window !== "undefined") {
+    // 새 보관 형식의 미전송 데이터도 보존합니다. 서버에서 찾지 못한 구형 행은 사용자가 복구 여부를 정합니다.
+    localMigratedCount += preserveGuestInventoryForAccount(window.localStorage, resolvedDeviceId, options.userId);
+    window.dispatchEvent(new Event("jipbab-inventory-migrated"));
+  }
+
   const remoteMigratedCount = tableResults.reduce((sum, item) => sum + item.migratedCount, 0);
 
   return {
@@ -220,3 +227,4 @@ export async function migrateDeviceData(options: MigrateDeviceDataOptions): Prom
     tableResults,
   };
 }
+

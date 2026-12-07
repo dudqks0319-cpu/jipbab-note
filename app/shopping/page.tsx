@@ -31,7 +31,7 @@ function externalLinkRel(isPartnerLink: boolean) {
 
 export default function ShoppingPage() {
   const isAppStoreDemo = useDemoMode()
-  const { items, addItem, toggleItem, removeItem, clearCheckedItems, source: shoppingSource } = useShopping()
+  const { items, addItem, toggleItem, removeItem, clearCheckedItems, source: shoppingSource, error: shoppingError, recoverableCount, recoverLocalItems } = useShopping()
   const { ingredients, addIngredient, updateIngredient, source: ingredientSource } = useIngredients()
   const partnerLinks = usePartnerLinks()
   const [showAddForm, setShowAddForm] = useState(false)
@@ -63,12 +63,13 @@ export default function ShoppingPage() {
       return
     }
 
-    void addItem({ name: normalizedName, quantity: normalizedQuantity, category: safeCategory })
-    setName('')
-    setQuantity('')
-    setCategory(DEFAULT_CATEGORY)
-    setCategoryTouched(false)
-    setStatusMessage('장보기 항목을 추가했어요. 계속 추가할 수 있습니다.')
+    void addItem({ name: normalizedName, quantity: normalizedQuantity, category: safeCategory }).then(() => {
+      setName('')
+      setQuantity('')
+      setCategory(DEFAULT_CATEGORY)
+      setCategoryTouched(false)
+      setStatusMessage('장보기 항목을 보관했어요. 연결되면 서버에도 반영합니다.')
+    }).catch(() => setStatusMessage('기기에 저장하지 못했습니다. 입력을 유지했으니 저장 공간을 확인해 주세요.'))
   }
 
   const handleNameChange = (value: string) => {
@@ -153,8 +154,19 @@ export default function ShoppingPage() {
         ) : null}
         {isLocalMode ? (
           <p className="mt-3 rounded-[14px] border border-[#f6d7b8] bg-[#fff7ed] px-3 py-2 text-[11px] font-bold leading-relaxed text-[#9a4f14]">
-            현재 일부 데이터가 이 기기에만 저장되는 로컬 모드입니다. 로그인/네트워크 복구 후 새로고침해 클라우드 동기화 상태를 확인하세요.
+            서버에 보내지 못한 변경은 이 계정의 기기 보관본에 남습니다. 연결이 돌아오면 자동으로 다시 전송합니다.
           </p>
+        ) : null}
+        {!isAppStoreDemo && shoppingError ? <p role="alert" className="mt-3 text-sm text-rose-600">{shoppingError.message}</p> : null}
+        {!isAppStoreDemo && recoverableCount > 0 ? (
+          <div className="mt-3 rounded-[14px] border border-[#f6d7b8] bg-[#fff7ed] p-3 text-[12px] text-[#9a4f14]">
+            <p>서버에서 확인하지 못한 이전 장보기 {recoverableCount}개를 보관했습니다. 다른 기기에서 지운 항목일 수도 있어 복구 여부를 확인해 주세요.</p>
+            <button type="button" className="mt-2 font-bold underline" onClick={() => {
+              if (window.confirm(`보관된 장보기 ${recoverableCount}개를 복구할까요? 서버에 없는 항목은 다시 추가됩니다.`)) {
+                void recoverLocalItems().catch(() => setStatusMessage('복구하지 못했습니다. 보관본은 유지됩니다.'))
+              }
+            }}>보관 장보기 복구</button>
+          </div>
         ) : null}
         <p className="mt-3 rounded-[14px] border border-[#eadcc9] bg-[#fffaf3] px-3 py-2 text-[11px] font-bold leading-relaxed text-[#7d6d5f]">
           {PARTNERS_DISCLOSURE}
@@ -401,3 +413,4 @@ function ShoppingRow({
     </div>
   )
 }
+
