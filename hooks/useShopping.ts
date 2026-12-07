@@ -1,12 +1,10 @@
 // 이 파일은 장보기 목록 CRUD를 Supabase 우선 + localStorage 폴백으로 제공합니다.
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback } from "react";
 import { v4 as uuidv4 } from "uuid";
 
-import { getDeviceId } from "@/lib/device-id";
-import { mergeShoppingItems } from "@/lib/shopping-sync";
-import { getSupabaseClient } from "@/lib/supabase";
+import { useInventory, type InventoryConfig } from "./useInventory";
 import type { IngredientCategory, ShoppingItem, ShoppingItemDraft } from "@/types";
 
 const STORAGE_KEY = "jipbab-note-shopping-items";
@@ -58,79 +56,6 @@ function rowToItem(row: RawShoppingRow): ShoppingItem {
   };
 }
 
-function safeReadLocalItems(deviceId: string): ShoppingItem[] {
-  if (typeof window === "undefined") {
-    return [];
-  }
-
-  const raw = window.localStorage.getItem(STORAGE_KEY);
-  if (!raw) {
-    return [];
-  }
-
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .filter((item): item is ShoppingItem => {
-        if (typeof item !== "object" || item === null) {
-          return false;
-        }
-
-        const record = item as Record<string, unknown>;
-        return (
-          typeof record.id === "string" &&
-          typeof record.name === "string" &&
-          typeof record.checked === "boolean" &&
-          typeof record.createdAt === "string"
-        );
-      })
-      .filter((item) => !item.deviceId || item.deviceId === deviceId);
-  } catch {
-    return [];
-  }
-}
-
-function safeWriteLocalItems(nextItems: ShoppingItem[]): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextItems));
-}
-
-function upsertLocalItems(nextItems: ShoppingItem[], deviceId: string): ShoppingItem[] {
-  const current = safeReadLocalItems(deviceId);
-  const nextMap = new Map(current.map((item) => [item.id, item]));
-  nextItems.forEach((item) => {
-    nextMap.set(item.id, item);
-  });
-  const merged = Array.from(nextMap.values()).sort(
-    (left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime(),
-  );
-  safeWriteLocalItems(merged);
-  return merged;
-}
-
-function replaceLocalItems(nextItems: ShoppingItem[]): ShoppingItem[] {
-  safeWriteLocalItems(nextItems);
-  return nextItems;
-}
-
-function removeLocalItem(deviceId: string, itemId: string): ShoppingItem[] {
-  const nextItems = safeReadLocalItems(deviceId).filter((item) => item.id !== itemId);
-  safeWriteLocalItems(nextItems);
-  return nextItems;
-}
-
-function removeLocalCheckedItems(deviceId: string): ShoppingItem[] {
-  const nextItems = safeReadLocalItems(deviceId).filter((item) => !item.checked);
-  safeWriteLocalItems(nextItems);
-  return nextItems;
-}
-
 function makeLocalItem(
   deviceId: string,
   userId: string | null,
@@ -169,10 +94,6 @@ function toInsertPayload(deviceId: string, userId: string | null, draft: Shoppin
   };
 }
 
-function makeError(message: string, source: ShoppingQuerySource): ShoppingQueryError {
-  return { message, source };
-}
-
 export interface UseShoppingResult {
   items: ShoppingItem[];
   uncheckedCount: number;
@@ -180,6 +101,8 @@ export interface UseShoppingResult {
   loading: boolean;
   error: ShoppingQueryError | null;
   source: ShoppingQuerySource;
+  recoverableCount: number;
+  recoverLocalItems: () => Promise<void>;
   addItem: (draft: ShoppingItemDraft) => Promise<void>;
   addItems: (drafts: ShoppingItemDraft[]) => Promise<void>;
   toggleItem: (itemId: string) => Promise<void>;
@@ -188,272 +111,51 @@ export interface UseShoppingResult {
   listItems: () => Promise<ShoppingItem[]>;
 }
 
+const shoppingConfig: InventoryConfig<ShoppingItem> = {
+  key: STORAGE_KEY,
+  table: "shopping_items",
+  fromRow: row => rowToItem(row as unknown as RawShoppingRow),
+  toRow: record => ({ ...toInsertPayload(record.deviceId, record.userId, record), checked: record.checked }),
+};
+
 export function useShopping(): UseShoppingResult {
-  const deviceId = useMemo(() => getDeviceId(), []);
-  const [items, setItems] = useState<ShoppingItem[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<ShoppingQueryError | null>(null);
-  const [source, setSource] = useState<ShoppingQuerySource>("local");
-
-  const listItems = useCallback(async (): Promise<ShoppingItem[]> => {
-    setLoading(true);
-    setError(null);
-
-    try {
-      const client = getSupabaseClient({ deviceId });
-      const { data, error: queryError } = await client
-        .from("shopping_items")
-        .select("*")
-        .order("created_at", { ascending: false });
-
-      if (queryError) {
-        throw queryError;
-      }
-
-      const localFallback = safeReadLocalItems(deviceId);
-      const mapped = (data ?? []).map((row) => rowToItem(row as RawShoppingRow));
-      const merged = mergeShoppingItems(localFallback, mapped);
-      setItems(merged);
-      setSource("supabase");
-      replaceLocalItems(merged);
-      return merged;
-    } catch (caught) {
-      const fallback = safeReadLocalItems(deviceId);
-      setItems(fallback);
-      setSource("local");
-      if (fallback.length > 0) {
-        console.warn("장보기 목록 로컬 표시로 전환", caught);
-        setError(null);
-      } else {
-        setError(makeError(caught instanceof Error ? caught.message : "장보기 목록 조회 실패", "supabase"));
-      }
-      return fallback;
-    } finally {
-      setLoading(false);
+  const inventory = useInventory(shoppingConfig);
+  const addItems = useCallback(async (drafts: ShoppingItemDraft[]) => {
+    const scope = inventory.requireScope();
+    const names = new Set(inventory.readCurrent().map(item => item.name.trim().toLowerCase()));
+    const records: ShoppingItem[] = [];
+    for (const input of drafts) {
+      const draft = normalizeDraft(input);
+      if (!draft.name || names.has(draft.name.toLowerCase())) continue;
+      names.add(draft.name.toLowerCase());
+      records.push(makeLocalItem(scope.deviceId, scope.userId, draft));
     }
-  }, [deviceId]);
-
-  const addItems = useCallback(
-    async (drafts: ShoppingItemDraft[]): Promise<void> => {
-      const cleanedDrafts = drafts
-        .map(normalizeDraft)
-        .filter((draft) => draft.name.length > 0);
-      if (cleanedDrafts.length === 0) {
-        return;
-      }
-
-      setLoading(true);
-      setError(null);
-      let userId: string | null = null;
-
-      try {
-        const client = getSupabaseClient({ deviceId });
-        const { data: authData } = await client.auth.getUser();
-        userId = authData.user?.id ?? null;
-
-        const existingNames = new Set(items.map((item) => item.name.trim().toLowerCase()));
-        const insertDrafts = cleanedDrafts.filter((draft) => !existingNames.has(draft.name.toLowerCase()));
-        if (insertDrafts.length === 0) {
-          setLoading(false);
-          return;
-        }
-
-        const { data, error: queryError } = await client
-          .from("shopping_items")
-          .insert(insertDrafts.map((draft) => toInsertPayload(deviceId, userId, draft)))
-          .select("*");
-
-        if (queryError) {
-          throw queryError;
-        }
-
-        const inserted = (data ?? []).map((row) => rowToItem(row as RawShoppingRow));
-        setItems((prev) => {
-          const nextItems = [...prev, ...inserted].sort(
-            (left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime(),
-          );
-          replaceLocalItems(nextItems);
-          return nextItems;
-        });
-        setSource("supabase");
-      } catch (caught) {
-        const nextLocalItems = cleanedDrafts.map((draft) => makeLocalItem(deviceId, userId, draft));
-        setItems((prev) => {
-          const nextItems = upsertLocalItems(
-            nextLocalItems.filter(
-              (draft) => !prev.some((item) => item.name.trim().toLowerCase() === draft.name.trim().toLowerCase()),
-            ),
-            deviceId,
-          );
-          return nextItems;
-        });
-        setSource("local");
-        console.warn("장보기 항목 로컬 저장으로 전환", caught);
-        setError(null);
-      } finally {
-        setLoading(false);
-      }
-    },
-    [deviceId, items],
-  );
-
-  const addItem = useCallback(
-    async (draft: ShoppingItemDraft) => {
-      await addItems([draft]);
-    },
-    [addItems],
-  );
-
-  const toggleItem = useCallback(
-    async (itemId: string): Promise<void> => {
-      setLoading(true);
-      setError(null);
-
-      try {
-        const client = getSupabaseClient({ deviceId });
-        const target = items.find((item) => item.id === itemId);
-        if (!target) {
-          setLoading(false);
-          return;
-        }
-
-        const { data, error: queryError } = await client
-          .from("shopping_items")
-          .update({ checked: !target.checked })
-          .eq("id", itemId)
-          .select("*")
-          .maybeSingle();
-
-        if (queryError) {
-          throw queryError;
-        }
-
-        if (!data) {
-          setLoading(false);
-          return;
-        }
-
-        const nextItem = rowToItem(data as RawShoppingRow);
-        setItems((prev) => {
-          const nextItems = prev.map((item) => (item.id === itemId ? nextItem : item));
-          replaceLocalItems(nextItems);
-          return nextItems;
-        });
-        setSource("supabase");
-      } catch (caught) {
-        setItems((prev) => {
-          const nextItems = prev.map((item) =>
-            item.id === itemId
-              ? {
-                  ...item,
-                  checked: !item.checked,
-                  updatedAt: new Date().toISOString(),
-                }
-              : item,
-          );
-          replaceLocalItems(nextItems);
-          return nextItems;
-        });
-        setSource("local");
-        console.warn("장보기 항목 업데이트 로컬 저장으로 전환", caught);
-        setError(null);
-      } finally {
-        setLoading(false);
-      }
-    },
-    [deviceId, items],
-  );
-
-  const removeItem = useCallback(
-    async (itemId: string): Promise<void> => {
-      setLoading(true);
-      setError(null);
-
-      try {
-        const client = getSupabaseClient({ deviceId });
-        const { error: queryError } = await client.from("shopping_items").delete().eq("id", itemId);
-        if (queryError) {
-          throw queryError;
-        }
-
-        setItems((prev) => {
-          const nextItems = prev.filter((item) => item.id !== itemId);
-          replaceLocalItems(nextItems);
-          return nextItems;
-        });
-        setSource("supabase");
-      } catch (caught) {
-        const nextItems = removeLocalItem(deviceId, itemId);
-        setItems(nextItems);
-        setSource("local");
-        console.warn("장보기 항목 삭제 로컬 저장으로 전환", caught);
-        setError(null);
-      } finally {
-        setLoading(false);
-      }
-    },
-    [deviceId],
-  );
-
-  const clearCheckedItems = useCallback(async (): Promise<void> => {
-    setLoading(true);
-    setError(null);
-
-    try {
-      const client = getSupabaseClient({ deviceId });
-      const checkedIds = items.filter((item) => item.checked).map((item) => item.id);
-      if (checkedIds.length === 0) {
-        setLoading(false);
-        return;
-      }
-
-      const { error: queryError } = await client.from("shopping_items").delete().in("id", checkedIds);
-      if (queryError) {
-        throw queryError;
-      }
-
-      setItems((prev) => {
-        const nextItems = prev.filter((item) => !item.checked);
-        replaceLocalItems(nextItems);
-        return nextItems;
-      });
-      setSource("supabase");
-    } catch (caught) {
-      const nextItems = removeLocalCheckedItems(deviceId);
-      setItems(nextItems);
-      setSource("local");
-      console.warn("완료 항목 정리 로컬 저장으로 전환", caught);
-      setError(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [deviceId, items]);
-
-  useEffect(() => {
-    void listItems();
-  }, [listItems]);
-
-  const uncheckedCount = useMemo(
-    () => items.filter((item) => !item.checked).length,
-    [items],
-  );
-  const checkedCount = useMemo(
-    () => items.filter((item) => item.checked).length,
-    [items],
-  );
-
+    if (records.length) await inventory.putMany(records, true);
+  }, [inventory.readCurrent, inventory.requireScope, inventory.putMany]);
+  const addItem = useCallback(async (draft: ShoppingItemDraft) => { await addItems([draft]); }, [addItems]);
+  const toggleItem = useCallback(async (id: string) => {
+    const target = inventory.readCurrent().find(item => item.id === id);
+    if (!target) return;
+    await inventory.put({ ...target, checked: !target.checked, updatedAt: new Date().toISOString() });
+  }, [inventory.readCurrent, inventory.put]);
+  const removeItem = useCallback(async (id: string) => { await inventory.remove([id]); }, [inventory.remove]);
+  const clearCheckedItems = useCallback(async () => {
+    await inventory.remove(inventory.readCurrent().filter(item => item.checked).map(item => item.id));
+  }, [inventory.readCurrent, inventory.remove]);
   return {
-    items,
-    uncheckedCount,
-    checkedCount,
-    loading,
-    error,
-    source,
+    items: inventory.records,
+    uncheckedCount: inventory.records.filter(item => !item.checked).length,
+    checkedCount: inventory.records.filter(item => item.checked).length,
+    loading: inventory.loading,
+    error: inventory.error,
+    source: inventory.source,
+    recoverableCount: inventory.recoveryCount,
+    recoverLocalItems: inventory.recover,
     addItem,
     addItems,
     toggleItem,
     removeItem,
     clearCheckedItems,
-    listItems,
+    listItems: inventory.refresh,
   };
 }
