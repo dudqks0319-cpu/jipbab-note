@@ -1,4 +1,4 @@
-// 이 파일은 홈 화면을 담당하며 참고 이미지의 앱스토어형 첫 화면을 구현합니다.
+// 이 파일은 냉장고 상태에 맞춰 홈의 추천 요리와 다음 행동을 보여줍니다.
 'use client'
 
 import Link from 'next/link'
@@ -18,12 +18,12 @@ import { useIngredients } from '@/hooks/useIngredients'
 import { useRecipeCatalog } from '@/hooks/useRecipes'
 import { useShopping } from '@/hooks/useShopping'
 import {
-  buildRecipeRecommendationReason,
-  findExpiringMatchedIngredients,
+  getEssentialMissingIngredients,
   rankRecipeRecommendations,
 } from '@/lib/matching'
 import { APPSTORE_DEMO_INGREDIENTS, APPSTORE_DEMO_RECIPES, APPSTORE_DEMO_SHOPPING_ITEMS } from '@/lib/demo-state'
 import { STARTER_INGREDIENT_NAMES, buildStarterIngredientPayloads } from '@/lib/starter-ingredients'
+import { homeRecipeAction, partitionHomeInventory } from '@/lib/home-recipe'
 import { getDday } from '@/lib/utils'
 
 const FALLBACK_RECIPE_IMAGE =
@@ -46,38 +46,21 @@ export default function HomePage() {
     [displayIngredients],
   )
 
-  const expiringCount = useMemo(
-    () => activeDisplayIngredients.filter((item) => getDday(item.expiryDate) <= 3).length,
-    [activeDisplayIngredients],
-  )
-
-  const recommendedRecipes = useMemo(() => {
-    return rankRecipeRecommendations(displayRecipeCatalog, activeDisplayIngredients)
-      .map(({ recipe, match, score }) => {
-        const expiringIngredients = findExpiringMatchedIngredients(match.matchedIngredients, activeDisplayIngredients)
-        return {
-          ...recipe,
-          ...match,
-          recommendationScore: score,
-          recommendationReason: buildRecipeRecommendationReason({
-            recipeName: recipe.name,
-            matchedIngredients: match.matchedIngredients,
-            missingIngredients: match.missingIngredients,
-            expiringIngredients,
-          }),
-          expiringIngredients,
-        }
-      })
-      .slice(0, 3)
-  }, [activeDisplayIngredients, displayRecipeCatalog])
+  // 지난 날짜를 오늘까지로 표시하거나 홈 추천의 보유 재료로 세지 않아요.
+  const inventory = useMemo(() => partitionHomeInventory(activeDisplayIngredients, getDday), [activeDisplayIngredients])
+  const recommendedRecipes = useMemo(() => rankRecipeRecommendations(displayRecipeCatalog, inventory.available)
+    .slice(0, 3)
+    .map(({ recipe, match }) => ({
+      ...recipe,
+      ...match,
+      action: homeRecipeAction(
+        match.matchedIngredients,
+        match.missingIngredients,
+        getEssentialMissingIngredients(match.missingIngredients),
+      ),
+    })), [displayRecipeCatalog, inventory.available])
 
   const topRecipe = recommendedRecipes[0]
-  const topExpiringIngredient = useMemo(() => {
-    return activeDisplayIngredients
-      .filter((item) => getDday(item.expiryDate) <= 3)
-      .sort((left, right) => getDday(left.expiryDate) - getDday(right.expiryDate))[0]
-  }, [activeDisplayIngredients])
-
   const isLoading = ingredientsLoading || recipesLoading
   const addStarterIngredients = async () => {
     const payloads = buildStarterIngredientPayloads(ingredients.map((item) => item.name))
@@ -103,41 +86,48 @@ export default function HomePage() {
       </section>
 
       <section className="px-5 pt-5">
-        {topRecipe ? (
-          <div className="mb-4 rounded-[20px] bg-[#2f2117] px-4 py-4 text-white shadow-[0_14px_28px_rgba(47,33,23,0.18)]">
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
-                <p className="text-[11px] font-black text-[#ffd8a8]">오늘 뭐 먹지?</p>
-                <h2 className="mt-1 line-clamp-1 text-[22px] font-black">{topRecipe.name} 추천</h2>
-                <p className="mt-2 text-[12px] font-semibold leading-5 text-[#f4dfc8]">
-                  {topRecipe.recommendationReason}
-                </p>
-              </div>
-              <span className="shrink-0 rounded-full bg-white/12 px-2.5 py-1 text-[11px] font-black text-[#ffe0b7]">
-                부족 {topRecipe.missingIngredients.length}개
-              </span>
+        {inventory.overdue > 0 ? (
+          <Link href="/fridge" className="mb-3 block rounded-2xl bg-[#ffede4] px-4 py-3 text-sm font-bold text-[#893311]">
+            기한이 지난 재료 {inventory.overdue}개는 홈 추천에서 제외했어요. 냉장고에서 확인하기
+          </Link>
+        ) : null}
+        {isLoading && !isAppStoreDemo ? (
+          <p role="status" className="mb-4 rounded-2xl bg-white px-4 py-5 text-sm text-[#5d493a]">
+            냉장고에 맞는 메뉴를 찾고 있어요.
+          </p>
+        ) : topRecipe && inventory.available.length > 0 ? (
+          <article className="mb-4 rounded-2xl bg-[#2f2117] p-4 text-white">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-[#ffd8a8]">
+              <p>오늘 뭐 먹지?</p>
+              <span className="rounded-full bg-white/10 px-3 py-1">{topRecipe.action.badge}</span>
             </div>
-            {topExpiringIngredient ? (
-              <p className="mt-3 rounded-[13px] bg-white/10 px-3 py-2 text-[12px] font-bold text-[#ffe7c9]">
-                {topExpiringIngredient.name} {getDday(topExpiringIngredient.expiryDate) <= 0 ? '오늘까지' : `D-${getDday(topExpiringIngredient.expiryDate)}`}라 먼저 쓰면 좋아요.
+            <h2 className="mt-2 break-words text-[22px] font-black">{topRecipe.name}</h2>
+            {topRecipe.matchedIngredients.length > 0 ? (
+              <p className="mt-2 break-words text-sm leading-6 text-[#f4dfc8]">
+                냉장고에 있어요 · {topRecipe.matchedIngredients.slice(0, 3).join(', ')}
+                {topRecipe.matchedIngredients.length > 3 ? ` 외 ${topRecipe.matchedIngredients.length - 3}개` : ''}
               </p>
             ) : null}
-            <div className="mt-3 grid grid-cols-2 gap-2">
+            <p className="mt-1 break-words text-sm leading-6">{topRecipe.action.detail}</p>
+            <div className="mt-4 flex flex-wrap items-center gap-2">
               <Link
-                href={`/recipe/${topRecipe.id}`}
-                className="flex min-h-11 items-center justify-center rounded-[13px] bg-white text-[13px] font-black text-[#2f2117]"
+                href={`/recipe/${topRecipe.id}${topRecipe.action.anchor}`}
+                className="flex min-h-12 flex-1 items-center justify-center rounded-xl bg-[#ffdeb5] px-3 py-2 text-center text-sm font-black text-[#2f2117]"
               >
-                요리 시작
+                {topRecipe.action.label}
               </Link>
-              <Link
-                href="/shopping"
-                className="flex min-h-11 items-center justify-center rounded-[13px] bg-[#ea5a1f] text-[13px] font-black text-white"
-              >
-                부족 재료 담기
-              </Link>
+              {topRecipe.action.anchor ? (
+                <Link href={`/recipe/${topRecipe.id}`} className="flex min-h-12 items-center justify-center rounded-xl border border-white/40 px-3 text-sm font-bold">
+                  레시피 보기
+                </Link>
+              ) : null}
             </div>
-          </div>
-        ) : null}
+          </article>
+        ) : (
+          <Link href={inventory.available.length === 0 ? '/fridge?add=1' : '/recipe'} className="mb-4 block rounded-2xl bg-white p-4 text-sm font-bold text-[#603719]">
+            {inventory.available.length === 0 ? '재료 하나를 등록하고 오늘의 추천을 받아보세요.' : '메뉴를 불러오지 못했어요. 레시피 목록에서 다시 확인해 보세요.'}
+          </Link>
+        )}
         <div className="flex items-center justify-between">
           <h2 className="text-[17px] font-black text-[#2f2117]">냉장고 요약</h2>
           <span className="text-[11px] font-semibold text-[#8f7f70]">
@@ -146,8 +136,8 @@ export default function HomePage() {
         </div>
         <div className="mt-3 grid grid-cols-3 gap-2">
           <SummaryBox label="보관" value={`${activeDisplayIngredients.length}개`} tone="bg-[#fff3d8] text-[#a66a17]" />
-          <SummaryBox label="신선" value={`${Math.max(activeDisplayIngredients.length - expiringCount, 0)}개`} tone="bg-[#eef6df] text-[#3d7b38]" />
-          <SummaryBox label="소진임박" value={`${expiringCount}개`} tone="bg-[#ffede4] text-[#d64b25]" />
+          <SummaryBox label="기한 지남" value={`${inventory.overdue}개`} tone="bg-[#f7ede5] text-[#7c3a18]" />
+          <SummaryBox label="3일 이내" value={`${inventory.dueSoon}개`} tone="bg-[#ffede4] text-[#d64b25]" />
         </div>
       </section>
 
@@ -170,7 +160,7 @@ export default function HomePage() {
               재료를 빠르게 등록하면 부족한 재료와 바로 만들 수 있는 레시피가 함께 보입니다.
             </p>
           </div>
-          {!isAppStoreDemo && activeDisplayIngredients.length === 0 ? (
+          {!isAppStoreDemo && !ingredientsLoading && activeDisplayIngredients.length === 0 ? (
             <div className="mt-3 rounded-[14px] bg-[#fff7ed] px-3 py-3">
               <p className="text-[12px] font-black text-[#4b3929]">처음이면 국민 재료부터 담아보세요.</p>
               <p className="mt-1 text-[11px] font-semibold text-[#8f7f70]">
@@ -208,7 +198,7 @@ export default function HomePage() {
 
       <section className="px-5 pt-5">
         <div className="flex items-center justify-between">
-          <h2 className="text-[17px] font-black text-[#2f2117]">오늘의 추천 레시피</h2>
+          <h2 className="text-[17px] font-black text-[#2f2117]">{inventory.available.length > 0 ? '오늘의 추천 레시피' : '레시피 둘러보기'}</h2>
           <Link href="/recipe" className="text-[12px] font-bold text-[#8f7f70]">
             더보기
           </Link>
@@ -232,7 +222,7 @@ export default function HomePage() {
                   <h3 className="line-clamp-1 text-[12px] font-black text-[#2f2117]">{recipe.name}</h3>
                   <div className="mt-1 flex items-center gap-1 text-[10px] font-bold text-[#a66a17]">
                     <Star size={10} className="fill-[#f0a51c] text-[#f0a51c]" />
-                    {recipe.missingIngredients.length === 0 ? '바로 가능' : `부족 ${recipe.missingIngredients.length}개`}
+                    {recipe.action.badge}
                   </div>
                 </div>
               </article>
