@@ -4,6 +4,8 @@
 import { useMemo } from "react";
 import { CheckCircle2, ShoppingCart } from "lucide-react";
 
+import { getDday } from "@/lib/utils";
+import { partitionHomeInventory } from "@/lib/home-recipe";
 import { useIngredients } from "@/hooks/useIngredients";
 import { useShopping } from "@/hooks/useShopping";
 import { suggestIngredientCategory } from "@/lib/ingredient-category";
@@ -32,7 +34,8 @@ export default function RecipeShoppingAssistant({
   const { ingredients, loading, updateIngredient } = useIngredients();
   const { items, addItems } = useShopping();
   const activeIngredients = useMemo(
-    () => ingredients.filter((item) => !item.consumedAt && !item.discardedAt),
+    // 홈에서 기한이 지나 제외한 재료를 상세에서 다시 보유로 세지 않습니다.
+    () => partitionHomeInventory(ingredients.filter((item) => !item.consumedAt && !item.discardedAt), getDday).available,
     [ingredients],
   );
 
